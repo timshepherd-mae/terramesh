@@ -1,0 +1,23 @@
+[general]
+name=TerraMesh Corridor Authoring
+qgisMinimumVersion=3.28
+qgisMaximumVersion=4.99
+description=Simplified 4-tab QGIS dock & Processing plugin with continuous kerb-boundary junction landings (across Corridors, Bends, Tapers, Laybys & neighbouring Junctions), 5-handle sculpted laybys wrapping seamlessly around Junctions/Bends/Tapers (linear straight tapers, interpolated curved tapers, and square-cap ends), initial corridor dotted width-preview cursor with 25px matching-type endpoint snapping & width adoption, ByCorridorType or Design Bake Styles with customizable type colours (also synced to Auto-by-type 3D DXF Breaklines) and aerial-only greyscale, brightness & transparency controls, Constrained Delaunay TIN, and federated Navisworks-ready Wavefront OBJ (Z-Up cm) + AutoCAD 2000 (DXF2000/AC1015 Z-Up m) 3D Breaklines export.
+version=4.6.0
+author=Geospatial Engineering Team
+email=gis@example.com
+about=Dockable QGIS authoring plugin and Processing Provider. Create pre-styled GeoPackage corridor/polygon layers or bind existing vector layers with map-unit data-defined corridor widths and categorized type colors (road, rail, water, utility, footpath, common_area). Resamples corridor LineStrings at user-defined sample gaps (preserving tight original vertices), offsets parallel tramlines adopting exact center Z (DTM/DSM/Fixed Z), builds rotated uniform grids inside polygons, removes exterior points inside corridors/polygons, and stitches a curvature-filtered Constrained Delaunay TIN with draped aerial imagery (GeoTIFF, XYZ tiles, WMS) exported as Top-Up Wavefront OBJ in the user-confirmed GeoTIFF CRS.
+tracker=https://github.com/example/terramesh_authoring/issues
+repository=https://github.com/example/terramesh_authoring
+tags=polyface,mesh,dtm,dsm,corridor,tramline,tin,delaunay,obj,aerial,texture,drape,crs,curvature,symbology
+homepage=https://github.com/example/terramesh_authoring
+category=Mesh
+icon=icon.svg
+experimental=False
+deprecated=False
+hasProcessingProvider=yes
+changelog=
+    4.6.0 - Re-imagined 2-element pair-selected alignment-driven junctions (T, Y, Slip-Lane, Single Roundabout Slip & dedicated Dual Roundabout-Slip with 2 draggable rim handles and splitter-island terrain hole), half-interval LHS/Centre/RHS Z-interpolation, strict commit-only finalization, and unified 3D DXF Breaklines export (companion + standalone) enforced inside the Constrained Delaunay TIN.
+    3.3.0 - Independent Left/Right junction fillet radii, extended T-stems with dual-zone snapping, curved Roundabout Outer-Arc arms, flush corridor clip-back, and pre-CDT spatial vertex seam welding.
+    3.2.0 - Hybrid Auto-Detect + manual map tools for same-type corridor Junctions & tapered Slip-Lanes, annular Roundabouts (with DTM/DSM terrain retained inside central islands), and parent-snapped Laybys; smooth Hermite branch-to-main Z-blending and watertight Constrained Delaunay tramline clip-back.
+    3.1.0 - Simplified 4-tab QGIS Dock (Draw, Build & Export, Settings, Overflow), self-contained Draw/Commit/Cancel controls, live map-unit corridor width rubberband jig, dual-mode live Attributes Palette, and one-click layer setup dialog.
