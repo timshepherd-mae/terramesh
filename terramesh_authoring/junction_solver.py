@@ -243,6 +243,52 @@ def resample_polyline_with_stations(pts: list, gap_m: float, extra_stations: lis
     return out_pts, all_s
 
 
+def _clean_concave_offset_fold(outer_edge: list, max_lookahead: int = 28) -> list:
+    """
+    Detect and collapse local concave-corner self-intersections (bow-tie loops) on an
+    offset outer kerb polyline (e.g. when a corridor or layby wraps around a tight corner
+    or junction fillet) while keeping len(outer_edge) unchanged so every inner/centreline
+    vertex stays paired 1-to-1 for clean triangulation.
+    """
+    pts = [tuple(p) for p in (outer_edge or [])]
+    n = len(pts)
+    if n < 4:
+        return pts
+    look = max(2, int(max_lookahead))
+    for _pass in range(4):
+        changed = False
+        i = 0
+        while i < n - 3:
+            a0, a1 = pts[i], pts[i + 1]
+            if math.hypot(a1[0] - a0[0], a1[1] - a0[1]) < 1e-6:
+                i += 1
+                continue
+            found_j = -1
+            hit_pt = None
+            j_max = min(n - 2, i + look)
+            for j in range(j_max, i + 1, -1):
+                b0, b1 = pts[j], pts[j + 1]
+                if math.hypot(b1[0] - b0[0], b1[1] - b0[1]) < 1e-6:
+                    continue
+                hit = _segment_intersection_2d(a0, a1, b0, b1)
+                if hit is not None:
+                    ix, iy, ta, tb = hit
+                    if 1e-5 < ta < 1.0 - 1e-5 or 1e-5 < tb < 1.0 - 1e-5:
+                        found_j = j
+                        hit_pt = (float(ix), float(iy))
+                        break
+            if found_j > i + 1 and hit_pt is not None:
+                for k in range(i + 1, found_j + 1):
+                    pts[k] = hit_pt
+                changed = True
+                i = found_j
+            else:
+                i += 1
+        if not changed:
+            break
+    return pts
+
+
 def build_variable_offset_tramlines(
     center_pts: list,
     left_half_widths: list,
@@ -251,7 +297,8 @@ def build_variable_offset_tramlines(
 ) -> tuple:
     """
     Offset center_pts laterally by per-vertex left_half_widths[i] and right_half_widths[i]
-    using a clamped miter bisector (used for both standard corridors and layby flares).
+    using a clamped miter bisector with inner-corner bow-tie fold cleanup so edge
+    breaklines stay 100% consistent with centreline geometry around sharp bends.
     """
     n = len(center_pts)
     if n < 2:
@@ -291,16 +338,23 @@ def build_variable_offset_tramlines(
                 l_scale = min(lw * 2.2, lw / denom)
                 r_scale = min(rw * 2.2, rw / denom)
 
-        lx, ly = cx + nx * l_scale, cy + ny * l_scale
-        rx, ry = cx - nx * r_scale, cy - ny * r_scale
-        if bounds is not None:
-            min_x, min_y, max_x, max_y = bounds
-            lx = max(min_x, min(max_x, lx))
-            ly = max(min_y, min(max_y, ly))
-            rx = max(min_x, min(max_x, rx))
-            ry = max(min_y, min(max_y, ry))
-        left_pts.append((lx, ly))
-        right_pts.append((rx, ry))
+        left_pts.append((cx + nx * l_scale, cy + ny * l_scale))
+        right_pts.append((cx - nx * r_scale, cy - ny * r_scale))
+
+    if n >= 4:
+        left_pts = _clean_concave_offset_fold(left_pts, max_lookahead=8)
+        right_pts = _clean_concave_offset_fold(right_pts, max_lookahead=8)
+
+    if bounds is not None:
+        min_x, min_y, max_x, max_y = bounds
+        left_pts = [
+            (max(min_x, min(max_x, p[0])), max(min_y, min(max_y, p[1])))
+            for p in left_pts
+        ]
+        right_pts = [
+            (max(min_x, min(max_x, p[0])), max(min_y, min(max_y, p[1])))
+            for p in right_pts
+        ]
 
     return left_pts, right_pts
 
@@ -843,32 +897,41 @@ def compute_layby_extra_width_at_station(
     s_bay_end: float,
     s_taper_end: float,
     extra_width_m: float,
+    width_start_m: float = None,
+    width_end_m: float = None,
 ) -> float:
     """
     Linear extra lateral width for a layby along station s:
+      - Independent start & end main bay widths (width_start_m -> width_end_m),
+        linearly interpolated across the main layby span (including curved/segmented edges).
       - On straight corridors, produces exact linear taper edges.
-      - On segmented/curved corridors, linearly interpolates width from extra_width_m to 0.
+      - On segmented/curved corridors, linearly interpolates width from end width to 0.
       - When taper length is reduced to near zero (< 0.25 m), collapses to a square cap end.
     """
-    ew = max(0.0, float(extra_width_m))
-    if ew <= 1e-6:
+    ws = max(0.0, float(width_start_m if width_start_m is not None else extra_width_m))
+    we = max(0.0, float(width_end_m if width_end_m is not None else extra_width_m))
+    if ws <= 1e-6 and we <= 1e-6:
         return 0.0
     eps = 1e-6
     if s < s_taper_start - eps or s > s_taper_end + eps:
         return 0.0
     if s_bay_start - eps <= s <= s_bay_end + eps:
-        return ew
+        span_bay = s_bay_end - s_bay_start
+        if span_bay <= 1e-6:
+            return 0.5 * (ws + we)
+        u = max(0.0, min(1.0, (s - s_bay_start) / span_bay))
+        return ws + (we - ws) * u
     if s < s_bay_start:
         span = s_bay_start - s_taper_start
         if span < 0.25:
-            return ew if s >= s_bay_start - eps else 0.0
+            return ws if s >= s_bay_start - eps else 0.0
         t = max(0.0, min(1.0, (s - s_taper_start) / span))
-        return ew * t
+        return ws * t
     span = s_taper_end - s_bay_end
     if span < 0.25:
-        return ew if s <= s_bay_end + eps else 0.0
+        return we if s <= s_bay_end + eps else 0.0
     t = max(0.0, min(1.0, (s_taper_end - s) / span))
-    return ew * t
+    return we * t
 
 
 def _polyline_vertex_stations(pts: list) -> list:
@@ -1501,15 +1564,18 @@ def build_layby_footprint(
     parent_rhs_pts: list = None,
     taper_start_m: float = None,
     taper_end_m: float = None,
+    width_start_m: float = None,
+    width_end_m: float = None,
 ) -> dict:
     """
     Build a layby/passing-bay polygon directly attached to one side
     (side_sign = +1 left or -1 right) of parent_pts (single corridor or composite
     Corridor + Bend + Taper alignment chain).
+      - Independent start & end main widths (width_start_m, width_end_m), smoothly
+        interpolated along straight or curved main layby edges.
       - Independent start & end taper lengths (taper_start_m, taper_end_m).
-      - Linear tapers on straight corridors; width linearly interpolated from main
-        layby width down to 0 across all parent segment vertices on curved corridors.
-      - Near-zero taper length (< 0.25 m) snaps to 0.0 m for a crisp square cap end.
+      - Near-zero taper length (< 0.25 m) snaps to 0.0 m for a crisp square cap end,
+        returning cap_start_mid_pt / cap_end_mid_pt for corridor snapping.
     """
     if len(parent_pts) < 2:
         return {}
@@ -1519,18 +1585,22 @@ def build_layby_footprint(
 
     sa = max(0.0, min(total, float(s_bay_start)))
     sb = max(0.0, min(total, float(s_bay_end)))
+    raw_ts = float(taper_start_m) if taper_start_m is not None else float(taper_length_m)
+    raw_te = float(taper_end_m) if taper_end_m is not None else float(taper_length_m)
+    ws = max(0.5, float(width_start_m if width_start_m is not None else extra_width_m))
+    we = max(0.5, float(width_end_m if width_end_m is not None else extra_width_m))
     if sa > sb:
         sa, sb = sb, sa
+        raw_ts, raw_te = raw_te, raw_ts
+        ws, we = we, ws
     if sb - sa < 1.0:
         mid = 0.5 * (sa + sb)
         sa = max(0.0, mid - 2.0)
         sb = min(total, mid + 2.0)
 
-    raw_ts = float(taper_start_m) if taper_start_m is not None else float(taper_length_m)
-    raw_te = float(taper_end_m) if taper_end_m is not None else float(taper_length_m)
     taper_s = 0.0 if raw_ts < 0.25 else max(0.0, raw_ts)
     taper_e = 0.0 if raw_te < 0.25 else max(0.0, raw_te)
-    ew = max(0.5, float(extra_width_m))
+    ew = 0.5 * (ws + we)
 
     s_ts = max(0.0, sa - taper_s)
     s_te = min(total, sb + taper_e)
@@ -1549,10 +1619,11 @@ def build_layby_footprint(
     sgn = 1.0 if float(side_sign) >= 0.0 else -1.0
 
     # Key stations: taper tips + main layby start/end + parent polyline vertices
-    # (straight corridors stay cleanly linear; curved/segmented corridors follow every segment vertex)
+    # (straight corridors stay cleanly linear; curved/segmented corridors smoothly interpolate width)
     raw_s = [s_ts, sa, sb, s_te]
-    if sb - sa > 12.0:
-        body_steps = max(2, int(math.ceil((sb - sa) / 12.0)))
+    step_span = 8.0 if abs(we - ws) > 0.05 else 12.0
+    if sb - sa > step_span:
+        body_steps = max(2, int(math.ceil((sb - sa) / step_span)))
         for k in range(1, body_steps):
             raw_s.append(sa + (sb - sa) * (float(k) / float(body_steps)))
 
@@ -1584,7 +1655,7 @@ def build_layby_footprint(
             rhs_pts=parent_rhs_pts,
         )
         enx, eny = sgn * (-ety), sgn * etx
-        dw = compute_layby_extra_width_at_station(s, s_ts, sa, sb, s_te, ew)
+        dw = compute_layby_extra_width_at_station(s, s_ts, sa, sb, s_te, ew, width_start_m=ws, width_end_m=we)
         center_pts_sub.append((cx, cy))
         inner_edge.append((ex, ey))
         outer_edge.append((ex + enx * dw, ey + eny * dw))
@@ -1600,6 +1671,32 @@ def build_layby_footprint(
     if ring:
         ring.append(ring[0])
 
+    def _square_cap_geom(p_in, p_out, p_adj_in):
+        dx_c = float(p_out[0]) - float(p_in[0])
+        dy_c = float(p_out[1]) - float(p_in[1])
+        cl = math.hypot(dx_c, dy_c)
+        if cl <= 1e-6:
+            return None, None, 0.0
+        mid = (0.5 * (float(p_in[0]) + float(p_out[0])), 0.5 * (float(p_in[1]) + float(p_out[1])))
+        tx = -dy_c / cl
+        ty = dx_c / cl
+        ref_x = float(p_in[0]) - float(p_adj_in[0])
+        ref_y = float(p_in[1]) - float(p_adj_in[1])
+        if tx * ref_x + ty * ref_y < 0.0:
+            tx, ty = -tx, -ty
+        return mid, (tx, ty), cl
+
+    cap_start_mid_pt, cap_start_out_dir, cap_start_w = (
+        _square_cap_geom(inner_edge[0], outer_edge[0], inner_edge[1])
+        if (square_start and len(inner_edge) >= 2 and len(outer_edge) >= 2)
+        else (None, None, 0.0)
+    )
+    cap_end_mid_pt, cap_end_out_dir, cap_end_w = (
+        _square_cap_geom(inner_edge[-1], outer_edge[-1], inner_edge[-2])
+        if (square_end and len(inner_edge) >= 2 and len(outer_edge) >= 2)
+        else (None, None, 0.0)
+    )
+
     return {
         's_taper_start': s_ts,
         's_bay_start': sa,
@@ -1607,11 +1704,23 @@ def build_layby_footprint(
         's_taper_end': s_te,
         'side_sign': sgn,
         'extra_width_m': ew,
+        'width_start_m': ws,
+        'width_end_m': we,
         'taper_length_m': 0.5 * (taper_s + taper_e),
         'taper_start_m': taper_s,
         'taper_end_m': taper_e,
         'square_start': square_start,
         'square_end': square_end,
+        'cap_start_mid_pt': cap_start_mid_pt,
+        'cap_end_mid_pt': cap_end_mid_pt,
+        'cap_start_out_dir': cap_start_out_dir,
+        'cap_end_out_dir': cap_end_out_dir,
+        'cap_start_inner_pt': inner_edge[0] if (square_start and inner_edge) else None,
+        'cap_start_outer_pt': outer_edge[0] if (square_start and outer_edge) else None,
+        'cap_end_inner_pt': inner_edge[-1] if (square_end and inner_edge) else None,
+        'cap_end_outer_pt': outer_edge[-1] if (square_end and outer_edge) else None,
+        'cap_start_width_m': cap_start_w if square_start else 0.0,
+        'cap_end_width_m': cap_end_w if square_end else 0.0,
         'sample_stations': sample_s,
         'center_pts': center_pts_sub,
         'inner_edge': inner_edge,
@@ -1671,23 +1780,27 @@ def _clip_synchronized_polylines(
     s_lo: float,
     s_hi: float,
     measure_on_center: bool = False,
+    local_stations: list = None,
 ) -> tuple:
     """
     Clip an edge polyline (and its synchronized center_pts & widths of equal length)
     to arc-length interval [s_lo, s_hi] measured along edge_pts (or center_pts when
     measure_on_center=True for exact corridor/link centreline station alignment).
+    When local_stations is supplied, returns a 4-tuple (out_e, out_c, out_w, out_ls)
+    preserving exact 1-to-1 per-vertex local stations; otherwise returns 3-tuple.
     """
     n = len(edge_pts)
+    want_ls = local_stations is not None and len(local_stations) == n
     if n < 2 or len(center_pts) != n or len(widths) != n:
-        return [], [], []
+        return ([], [], [], []) if want_ls else ([], [], [])
     st = _polyline_vertex_stations(center_pts if measure_on_center else edge_pts)
     tot = st[-1]
     if tot <= 1e-6:
-        return [], [], []
+        return ([], [], [], []) if want_ls else ([], [], [])
     a = max(0.0, min(tot, float(s_lo)))
     b = max(0.0, min(tot, float(s_hi)))
     if b - a <= 1e-4:
-        return [], [], []
+        return ([], [], [], []) if want_ls else ([], [], [])
 
     def _interp(s_val: float):
         for i in range(n - 1):
@@ -1703,26 +1816,38 @@ def _clip_synchronized_polylines(
                     center_pts[i][1] + (center_pts[i + 1][1] - center_pts[i][1]) * f,
                 )
                 w = float(widths[i]) + (float(widths[i + 1]) - float(widths[i])) * f
-                return e, c, w
-        return edge_pts[-1], center_pts[-1], float(widths[-1])
+                ls_v = (
+                    float(local_stations[i]) + (float(local_stations[i + 1]) - float(local_stations[i])) * f
+                    if want_ls
+                    else 0.0
+                )
+                return e, c, w, ls_v
+        return edge_pts[-1], center_pts[-1], float(widths[-1]), (float(local_stations[-1]) if want_ls else 0.0)
 
-    e0, c0, w0 = _interp(a)
+    e0, c0, w0, ls0 = _interp(a)
     out_e = [e0]
     out_c = [c0]
     out_w = [w0]
+    out_ls = [ls0]
     for i in range(n):
         if a + 1e-4 < st[i] < b - 1e-4:
             if math.hypot(edge_pts[i][0] - out_e[-1][0], edge_pts[i][1] - out_e[-1][1]) > 1e-4:
                 out_e.append(edge_pts[i])
                 out_c.append(center_pts[i])
                 out_w.append(float(widths[i]))
-    e1, c1, w1 = _interp(b)
+                if want_ls:
+                    out_ls.append(float(local_stations[i]))
+    e1, c1, w1, ls1 = _interp(b)
     if math.hypot(e1[0] - out_e[-1][0], e1[1] - out_e[-1][1]) > 1e-4:
         out_e.append(e1)
         out_c.append(c1)
         out_w.append(w1)
+        if want_ls:
+            out_ls.append(ls1)
     if len(out_e) < 2:
-        return [], [], []
+        return ([], [], [], []) if want_ls else ([], [], [])
+    if want_ls:
+        return out_e, out_c, out_w, out_ls
     return out_e, out_c, out_w
 
 
@@ -1744,6 +1869,53 @@ def _sync_center_to_edge_length(edge_pts: list, center_pts: list) -> list:
         cx, cy, _, _ = polyline_point_and_tangent_at_station(center_pts, frac * tot_c)
         out.append((float(cx), float(cy)))
     return out
+
+
+def _map_kerb_member_station(member: dict, s_kerb: float) -> float:
+    """
+    Map a kerb-chain arc-length station s_kerb inside member onto that member's exact
+    native local station (centreline station for corridor/bend/taper; native edge arc-length
+    for junction_lhs/junction_rhs/layby) using exact per-vertex piecewise interpolation when
+    edge_s_pts/local_s_pts are present.
+    """
+    ms0 = float(member['s_start'])
+    ms1 = float(member['s_end'])
+    sv = max(ms0, min(ms1, float(s_kerb)))
+    es_pts = member.get('edge_s_pts')
+    ls_pts = member.get('local_s_pts')
+    if es_pts and ls_pts and len(es_pts) == len(ls_pts) and len(es_pts) >= 2:
+        if sv <= es_pts[0] + 1e-9:
+            return float(ls_pts[0])
+        if sv >= es_pts[-1] - 1e-9:
+            return float(ls_pts[-1])
+        for i in range(len(es_pts) - 1):
+            if sv <= es_pts[i + 1] + 1e-9:
+                seg_l = es_pts[i + 1] - es_pts[i]
+                f = max(0.0, min(1.0, (sv - es_pts[i]) / seg_l)) if seg_l > 1e-9 else 0.0
+                return float(ls_pts[i] + (ls_pts[i + 1] - ls_pts[i]) * f)
+        return float(ls_pts[-1])
+    span_m = max(1e-6, ms1 - ms0)
+    f = max(0.0, min(1.0, (sv - ms0) / span_m))
+    ls0 = float(member['local_s0'])
+    ls1 = float(member['local_s1'])
+    return float(ls0 + (ls1 - ls0) * f)
+
+
+def _slice_member_station_table(member: dict, a: float, b: float, delta_s: float) -> tuple:
+    """Slice a member's (edge_s_pts, local_s_pts) table to [a, b] and shift edge_s by delta_s."""
+    es_pts = member.get('edge_s_pts')
+    ls_pts = member.get('local_s_pts')
+    if not es_pts or not ls_pts or len(es_pts) != len(ls_pts) or len(es_pts) < 2:
+        return None, None
+    out_e = [float(a + delta_s)]
+    out_l = [_map_kerb_member_station(member, a)]
+    for ek, lk in zip(es_pts, ls_pts):
+        if a + 1e-4 < ek < b - 1e-4:
+            out_e.append(float(ek + delta_s))
+            out_l.append(float(lk))
+    out_e.append(float(b + delta_s))
+    out_l.append(_map_kerb_member_station(member, b))
+    return out_e, out_l
 
 
 def _rotate_closed_kerb_chain(chain: dict, seam_station: float) -> dict:
@@ -1772,7 +1944,7 @@ def _rotate_closed_kerb_chain(chain: dict, seam_station: float) -> dict:
     new_c = list(c_hi) + list(c_lo[1:])
     new_w = list(w_hi) + list(w_lo[1:])
 
-    # Remap member intervals across the cut
+    # Remap member intervals & exact station lookup tables across the cut
     new_members = []
     shift = tot - s_cut
     for m in (chain.get('members') or []):
@@ -1784,14 +1956,14 @@ def _rotate_closed_kerb_chain(chain: dict, seam_station: float) -> dict:
             b = ms1
             if b - a > 1e-4:
                 m2 = dict(m)
-                frac_a = (a - ms0) / max(1e-6, ms1 - ms0)
-                frac_b = (b - ms0) / max(1e-6, ms1 - ms0)
-                ls0 = float(m['local_s0'])
-                ls1 = float(m['local_s1'])
                 m2['s_start'] = float(a - s_cut)
                 m2['s_end'] = float(b - s_cut)
-                m2['local_s0'] = float(ls0 + (ls1 - ls0) * frac_a)
-                m2['local_s1'] = float(ls0 + (ls1 - ls0) * frac_b)
+                m2['local_s0'] = _map_kerb_member_station(m, a)
+                m2['local_s1'] = _map_kerb_member_station(m, b)
+                es_sub, ls_sub = _slice_member_station_table(m, a, b, -s_cut)
+                if es_sub is not None:
+                    m2['edge_s_pts'] = es_sub
+                    m2['local_s_pts'] = ls_sub
                 new_members.append(m2)
         # Part below s_cut moves to [ms0 + shift, ms1 + shift]
         if ms0 < s_cut - 1e-4:
@@ -1799,14 +1971,14 @@ def _rotate_closed_kerb_chain(chain: dict, seam_station: float) -> dict:
             b = min(ms1, s_cut)
             if b - a > 1e-4:
                 m2 = dict(m)
-                frac_a = (a - ms0) / max(1e-6, ms1 - ms0)
-                frac_b = (b - ms0) / max(1e-6, ms1 - ms0)
-                ls0 = float(m['local_s0'])
-                ls1 = float(m['local_s1'])
                 m2['s_start'] = float(a + shift)
                 m2['s_end'] = float(b + shift)
-                m2['local_s0'] = float(ls0 + (ls1 - ls0) * frac_a)
-                m2['local_s1'] = float(ls0 + (ls1 - ls0) * frac_b)
+                m2['local_s0'] = _map_kerb_member_station(m, a)
+                m2['local_s1'] = _map_kerb_member_station(m, b)
+                es_sub, ls_sub = _slice_member_station_table(m, a, b, shift)
+                if es_sub is not None:
+                    m2['edge_s_pts'] = es_sub
+                    m2['local_s_pts'] = ls_sub
                 new_members.append(m2)
     new_members.sort(key=lambda item: item['s_start'])
 
@@ -1913,7 +2085,8 @@ def _sample_kerb_edge_arc(kerb_chain: dict, s_from: float, s_to: float, step_m: 
 def map_kerb_interval_to_members(members: list, s_lo: float, s_hi: float) -> list:
     """
     Map an arc-length interval [s_lo, s_hi] on an oriented kerb chain onto every overlapped
-    member's local station interval and piece metadata.
+    member's exact local station interval and piece metadata (using exact per-vertex
+    edge_s_pts -> local_s_pts mapping so bends, curves, and corners have zero drift).
     Note: for corridor/bend/taper pieces, local_lo/local_hi are mapped back to the piece's
     CENTRELINE station space (including clip_start offset for corridors) so side_openings
     match the exact station coordinates expected by mesh_engine.
@@ -1930,15 +2103,14 @@ def map_kerb_interval_to_members(members: list, s_lo: float, s_hi: float) -> lis
         ov1 = min(b, ms1)
         if ov1 - ov0 <= 1e-3:
             continue
-        span_m = max(1e-6, ms1 - ms0)
-        f0 = max(0.0, min(1.0, (ov0 - ms0) / span_m))
-        f1 = max(0.0, min(1.0, (ov1 - ms0) / span_m))
-        ls0 = float(m['local_s0'])
-        ls1 = float(m['local_s1'])
-        val_a = ls0 + (ls1 - ls0) * f0
-        val_b = ls0 + (ls1 - ls0) * f1
-        loc_lo = min(val_a, val_b)
-        loc_hi = max(val_a, val_b)
+        val_a = _map_kerb_member_station(m, ov0)
+        val_b = _map_kerb_member_station(m, ov1)
+        if val_a <= val_b:
+            loc_lo, loc_hi = val_a, val_b
+            kerb_s_lo, kerb_s_hi = ov0, ov1
+        else:
+            loc_lo, loc_hi = val_b, val_a
+            kerb_s_lo, kerb_s_hi = ov1, ov0
         if loc_hi - loc_lo > 1e-3:
             hits.append({
                 'piece_kind': m.get('piece_kind', 'corridor'),
@@ -1947,6 +2119,8 @@ def map_kerb_interval_to_members(members: list, s_lo: float, s_hi: float) -> lis
                 'reversed': bool(m.get('reversed', False)),
                 'local_lo': float(loc_lo),
                 'local_hi': float(loc_hi),
+                'kerb_s_lo': float(kerb_s_lo),
+                'kerb_s_hi': float(kerb_s_hi),
                 'side_sign': float(m.get('side_sign', 1.0)),
                 'member': m,
             })
@@ -2046,10 +2220,17 @@ def build_kerb_boundary_graph(
         c_ce = max(0.0, float(c.get('clip_end', 0.0)))
         if c_cs + c_ce >= raw_len - 0.5:
             continue
-        eff_pts = clip_polyline_ends(raw_pts, c_cs, c_ce) if (c_cs > 1e-3 or c_ce > 1e-3) else raw_pts
+        eff_pts_raw = clip_polyline_ends(raw_pts, c_cs, c_ce) if (c_cs > 1e-3 or c_ce > 1e-3) else raw_pts
+        if len(eff_pts_raw) < 2:
+            continue
+        # Resample with the exact corridor sample_gap_m so kerb edge geometry matches
+        # mesh_engine Section 1G tramlines 1-to-1 around bends and corners.
+        s_gap = max(0.5, float(c.get('sample_gap_m', 12.0)))
+        eff_pts, eff_local_st = resample_polyline_with_stations(eff_pts_raw, s_gap)
         if len(eff_pts) < 2:
             continue
-        eff_len = polyline_length(eff_pts)
+        eff_len = eff_local_st[-1] if eff_local_st else polyline_length(eff_pts)
+        eff_global_st = [c_cs + float(sv) for sv in eff_local_st]
         w_val = max(0.5, float(c.get('width_m', 12.0)))
         hw = [w_val * 0.5] * len(eff_pts)
         l_pts, r_pts = build_variable_offset_tramlines(eff_pts, hw, hw)
@@ -2071,7 +2252,9 @@ def build_kerb_boundary_graph(
 
         # Left kerb (forward along eff_pts -> road on RIGHT, exterior on LEFT)
         for (ia, ib) in _subtract_intervals(eff_len, l_opens):
-            se, sc, sw = _clip_synchronized_polylines(l_pts, eff_pts, ws, ia, ib, measure_on_center=True)
+            se, sc, sw, sls = _clip_synchronized_polylines(
+                l_pts, eff_pts, ws, ia, ib, measure_on_center=True, local_stations=eff_global_st
+            )
             if len(se) >= 2:
                 atomic_pieces.append({
                     'piece_kind': 'corridor',
@@ -2081,6 +2264,7 @@ def build_kerb_boundary_graph(
                     'edge_pts': se,
                     'center_pts': sc,
                     'widths': sw,
+                    'local_st': sls,
                     'reversed': False,
                     'side_sign': 1.0,
                     'local_s0': float(c_cs + ia),
@@ -2091,7 +2275,9 @@ def build_kerb_boundary_graph(
 
         # Right kerb (reversed along eff_pts -> road on RIGHT, exterior on LEFT)
         for (ia, ib) in _subtract_intervals(eff_len, r_opens):
-            se, sc, sw = _clip_synchronized_polylines(r_pts, eff_pts, ws, ia, ib, measure_on_center=True)
+            se, sc, sw, sls = _clip_synchronized_polylines(
+                r_pts, eff_pts, ws, ia, ib, measure_on_center=True, local_stations=eff_global_st
+            )
             if len(se) >= 2:
                 atomic_pieces.append({
                     'piece_kind': 'corridor',
@@ -2101,6 +2287,7 @@ def build_kerb_boundary_graph(
                     'edge_pts': list(reversed(se)),
                     'center_pts': list(reversed(sc)),
                     'widths': list(reversed(sw)),
+                    'local_st': list(reversed(sls)),
                     'reversed': True,
                     'side_sign': -1.0,
                     'local_s0': float(c_cs + ib),
@@ -2119,7 +2306,8 @@ def build_kerb_boundary_graph(
         n = len(c_pts)
         if n < 2:
             continue
-        c_len = polyline_length(c_pts)
+        c_st = _polyline_vertex_stations(c_pts)
+        c_len = c_st[-1]
         if c_len < 0.25:
             continue
         ws = [max(0.5, float(v)) for v in (lk.get('widths') or [])]
@@ -2140,7 +2328,9 @@ def build_kerb_boundary_graph(
 
         pk = str(lk.get('kind', 'bend'))
         for (ia, ib) in _subtract_intervals(c_len, l_opens):
-            se, sc, sw = _clip_synchronized_polylines(l_pts, c_pts, ws, ia, ib, measure_on_center=True)
+            se, sc, sw, sls = _clip_synchronized_polylines(
+                l_pts, c_pts, ws, ia, ib, measure_on_center=True, local_stations=c_st
+            )
             if len(se) >= 2:
                 atomic_pieces.append({
                     'piece_kind': pk,
@@ -2150,6 +2340,7 @@ def build_kerb_boundary_graph(
                     'edge_pts': se,
                     'center_pts': sc,
                     'widths': sw,
+                    'local_st': sls,
                     'reversed': False,
                     'side_sign': 1.0,
                     'local_s0': float(ia),
@@ -2159,7 +2350,9 @@ def build_kerb_boundary_graph(
                 })
 
         for (ia, ib) in _subtract_intervals(c_len, r_opens):
-            se, sc, sw = _clip_synchronized_polylines(r_pts, c_pts, ws, ia, ib, measure_on_center=True)
+            se, sc, sw, sls = _clip_synchronized_polylines(
+                r_pts, c_pts, ws, ia, ib, measure_on_center=True, local_stations=c_st
+            )
             if len(se) >= 2:
                 atomic_pieces.append({
                     'piece_kind': pk,
@@ -2169,6 +2362,7 @@ def build_kerb_boundary_graph(
                     'edge_pts': list(reversed(se)),
                     'center_pts': list(reversed(sc)),
                     'widths': list(reversed(sw)),
+                    'local_st': list(reversed(sls)),
                     'reversed': True,
                     'side_sign': -1.0,
                     'local_s0': float(ib),
@@ -2196,12 +2390,13 @@ def build_kerb_boundary_graph(
         ct = (pj.get('corridor_type') or 'road').strip().lower()
 
         if len(l_pts) >= 2:
-            l_len = polyline_length(l_pts)
+            l_st = _polyline_vertex_stations(l_pts)
+            l_len = l_st[-1]
             l_ctr = _sync_center_to_edge_length(l_pts, c_pts)
             l_ws = [bw] * len(l_pts)
             l_opens = list(pj.get('lhs_openings') or [])
             for (ia, ib) in _subtract_intervals(l_len, l_opens):
-                se, sc, sw = _clip_synchronized_polylines(l_pts, l_ctr, l_ws, ia, ib)
+                se, sc, sw, sls = _clip_synchronized_polylines(l_pts, l_ctr, l_ws, ia, ib, local_stations=l_st)
                 if len(se) >= 2:
                     atomic_pieces.append({
                         'piece_kind': 'junction_lhs',
@@ -2211,6 +2406,7 @@ def build_kerb_boundary_graph(
                         'edge_pts': se,
                         'center_pts': sc,
                         'widths': sw,
+                        'local_st': sls,
                         'reversed': False,
                         'side_sign': 1.0,
                         'local_s0': float(ia),
@@ -2220,12 +2416,13 @@ def build_kerb_boundary_graph(
                     })
 
         if len(r_pts) >= 2:
-            r_len = polyline_length(r_pts)
+            r_st = _polyline_vertex_stations(r_pts)
+            r_len = r_st[-1]
             r_ctr = _sync_center_to_edge_length(r_pts, c_pts)
             r_ws = [bw] * len(r_pts)
             r_opens = list(pj.get('rhs_openings') or [])
             for (ia, ib) in _subtract_intervals(r_len, r_opens):
-                se, sc, sw = _clip_synchronized_polylines(r_pts, r_ctr, r_ws, ia, ib)
+                se, sc, sw, sls = _clip_synchronized_polylines(r_pts, r_ctr, r_ws, ia, ib, local_stations=r_st)
                 if len(se) >= 2:
                     atomic_pieces.append({
                         'piece_kind': 'junction_rhs',
@@ -2235,6 +2432,7 @@ def build_kerb_boundary_graph(
                         'edge_pts': list(reversed(se)),
                         'center_pts': list(reversed(sc)),
                         'widths': list(reversed(sw)),
+                        'local_st': list(reversed(sls)),
                         'reversed': True,
                         'side_sign': -1.0,
                         'local_s0': float(ib),
@@ -2258,11 +2456,12 @@ def build_kerb_boundary_graph(
             c_pts = _sync_center_to_edge_length(e_pts, lb.get('outer_boundary_center_pts') or lb.get('center_pts') or e_pts)
             w_val = max(0.5, float(lb.get('width_m', lb.get('parent_width_m', 12.0))))
             ws = [w_val] * len(e_pts)
-            lb_len = polyline_length(e_pts)
+            lb_st = _polyline_vertex_stations(e_pts)
+            lb_len = lb_st[-1]
             lb_opens = list(lb.get('outer_openings') or [])
             ct = (lb.get('corridor_type') or 'road').strip().lower()
             for (ia, ib) in _subtract_intervals(lb_len, lb_opens):
-                se, sc, sw = _clip_synchronized_polylines(e_pts, c_pts, ws, ia, ib)
+                se, sc, sw, sls = _clip_synchronized_polylines(e_pts, c_pts, ws, ia, ib, local_stations=lb_st)
                 if len(se) >= 2:
                     atomic_pieces.append({
                         'piece_kind': 'layby',
@@ -2272,6 +2471,7 @@ def build_kerb_boundary_graph(
                         'edge_pts': se,
                         'center_pts': sc,
                         'widths': sw,
+                        'local_st': sls,
                         'reversed': False,
                         'side_sign': 1.0,
                         'local_s0': float(ia),
@@ -2340,14 +2540,19 @@ def build_kerb_boundary_graph(
             pe = pc['edge_pts']
             pc_pts = pc['center_pts']
             pw = pc['widths']
+            pls = pc.get('local_st')
             if len(pe) < 2:
                 continue
             s_start = cum_s
             start_k = 0
+            m_edge_s = []
+            m_local_s = []
             if all_e:
                 seam_d = math.hypot(pe[0][0] - all_e[-1][0], pe[0][1] - all_e[-1][1])
                 if seam_d <= 0.05:
                     start_k = 1
+                    m_edge_s.append(float(cum_s))
+                    m_local_s.append(float(pls[0]) if (pls and len(pls) == len(pe)) else float(pc['local_s0']))
                 else:
                     cum_s += seam_d
                     s_start = cum_s
@@ -2357,7 +2562,10 @@ def build_kerb_boundary_graph(
                 all_e.append(pe[k])
                 all_c.append(pc_pts[k])
                 all_w.append(pw[k])
-            members.append({
+                m_edge_s.append(float(cum_s))
+                if pls and len(pls) == len(pe):
+                    m_local_s.append(float(pls[k]))
+            m_rec = {
                 'piece_kind': pc['piece_kind'],
                 'id': pc['id'],
                 'fid': pc['fid'],
@@ -2369,7 +2577,11 @@ def build_kerb_boundary_graph(
                 'side_sign': float(pc['side_sign']),
                 'orig_len': float(pc['orig_len']),
                 'clip_start': float(pc['clip_start']),
-            })
+            }
+            if len(m_edge_s) == len(m_local_s) and len(m_edge_s) >= 2:
+                m_rec['edge_s_pts'] = m_edge_s
+                m_rec['local_s_pts'] = m_local_s
+            members.append(m_rec)
         if len(all_e) < 2:
             return
         if is_closed:
@@ -2538,49 +2750,7 @@ def select_kerb_chain_for_host_and_branch(
     return best_ch or {}
 
 
-def _clean_concave_offset_fold(outer_edge: list) -> list:
-    """
-    Detect and collapse local concave-corner self-intersections (bow-tie loops) on an
-    offset outer kerb polyline (e.g. when a layby wraps around a tight junction fillet)
-    while keeping len(outer_edge) unchanged so every inner-edge vertex stays paired
-    1-to-1 for clean fan triangulation.
-    """
-    pts = [tuple(p) for p in (outer_edge or [])]
-    n = len(pts)
-    if n < 4:
-        return pts
-    for _pass in range(4):
-        changed = False
-        i = 0
-        while i < n - 3:
-            a0, a1 = pts[i], pts[i + 1]
-            if math.hypot(a1[0] - a0[0], a1[1] - a0[1]) < 1e-6:
-                i += 1
-                continue
-            found_j = -1
-            hit_pt = None
-            j_max = min(n - 2, i + 28)
-            for j in range(j_max, i + 1, -1):
-                b0, b1 = pts[j], pts[j + 1]
-                if math.hypot(b1[0] - b0[0], b1[1] - b0[1]) < 1e-6:
-                    continue
-                hit = _segment_intersection_2d(a0, a1, b0, b1)
-                if hit is not None:
-                    ix, iy, ta, tb = hit
-                    if 1e-5 < ta < 1.0 - 1e-5 or 1e-5 < tb < 1.0 - 1e-5:
-                        found_j = j
-                        hit_pt = (float(ix), float(iy))
-                        break
-            if found_j > i + 1 and hit_pt is not None:
-                for k in range(i + 1, found_j + 1):
-                    pts[k] = hit_pt
-                changed = True
-                i = found_j
-            else:
-                i += 1
-        if not changed:
-            break
-    return pts
+
 
 
 def build_layby_footprint_on_kerb(
@@ -2591,15 +2761,20 @@ def build_layby_footprint_on_kerb(
     taper_length_m: float = 12.0,
     taper_start_m: float = None,
     taper_end_m: float = None,
+    width_start_m: float = None,
+    width_end_m: float = None,
 ) -> dict:
     """
     Build a layby / passing-bay polygon directly attached to an oriented kerb boundary
     chain (Corridors + Bends + Tapers + Pair Junctions).
+      - Independent start & end main bay widths (width_start_m -> width_end_m), smoothly
+        interpolated across straight and curved/segmented kerb chains.
       - Outward offset is strictly along the kerb chain's exterior normal (-ety, etx)
         with clamped corner miters and concave-corner fold cleanup so laybys wrap smoothly
         around tight junction fillets without bow-tie self-intersections.
       - Independent start/end tapers (linear on straight segments, linearly interpolated
-        across curved/segmented vertices, < 0.25 m snapped to 0.0 m square cap).
+        across curved/segmented vertices, < 0.25 m snapped to 0.0 m square cap with
+        cap_start_mid_pt / cap_end_mid_pt exported for corridor snapping).
     """
     edge_pts = (kerb_chain or {}).get('edge_pts') or []
     if len(edge_pts) < 2:
@@ -2610,18 +2785,22 @@ def build_layby_footprint_on_kerb(
 
     sa = max(0.0, min(total, float(s_bay_start)))
     sb = max(0.0, min(total, float(s_bay_end)))
+    raw_ts = float(taper_start_m) if taper_start_m is not None else float(taper_length_m)
+    raw_te = float(taper_end_m) if taper_end_m is not None else float(taper_length_m)
+    ws = max(0.5, float(width_start_m if width_start_m is not None else extra_width_m))
+    we = max(0.5, float(width_end_m if width_end_m is not None else extra_width_m))
     if sa > sb:
         sa, sb = sb, sa
+        raw_ts, raw_te = raw_te, raw_ts
+        ws, we = we, ws
     if sb - sa < 1.0:
         mid = 0.5 * (sa + sb)
         sa = max(0.0, mid - 2.0)
         sb = min(total, mid + 2.0)
 
-    raw_ts = float(taper_start_m) if taper_start_m is not None else float(taper_length_m)
-    raw_te = float(taper_end_m) if taper_end_m is not None else float(taper_length_m)
     taper_s = 0.0 if raw_ts < 0.25 else max(0.0, raw_ts)
     taper_e = 0.0 if raw_te < 0.25 else max(0.0, raw_te)
-    ew = max(0.5, float(extra_width_m))
+    ew = 0.5 * (ws + we)
 
     s_ts = max(0.0, sa - taper_s)
     s_te = min(total, sb + taper_e)
@@ -2639,8 +2818,9 @@ def build_layby_footprint_on_kerb(
         taper_e = s_te - sb
 
     raw_s = [s_ts, sa, sb, s_te]
-    if sb - sa > 12.0:
-        body_steps = max(2, int(math.ceil((sb - sa) / 12.0)))
+    step_span = 8.0 if abs(we - ws) > 0.05 else 12.0
+    if sb - sa > step_span:
+        body_steps = max(2, int(math.ceil((sb - sa) / step_span)))
         for k in range(1, body_steps):
             raw_s.append(sa + (sb - sa) * (float(k) / float(body_steps)))
 
@@ -2663,7 +2843,7 @@ def build_layby_footprint_on_kerb(
         ex, ey, cx, cy, _etx, _ety, _hw = _kerb_edge_at_station(kerb_chain, s)
         inner_edge.append((ex, ey))
         center_pts_sub.append((cx, cy))
-        dws.append(compute_layby_extra_width_at_station(s, s_ts, sa, sb, s_te, ew))
+        dws.append(compute_layby_extra_width_at_station(s, s_ts, sa, sb, s_te, ew, width_start_m=ws, width_end_m=we))
 
     # Compute smooth clamped-miter exterior normals along inner_edge (exterior = LEFT = (-ty, tx))
     n_s = len(inner_edge)
@@ -2735,6 +2915,32 @@ def build_layby_footprint_on_kerb(
             outer_boundary.append(inner_edge[-1])
             outer_boundary_ctr.append(center_pts_sub[-1])
 
+    def _square_cap_geom_k(p_in, p_out, p_adj_in):
+        dx_c = float(p_out[0]) - float(p_in[0])
+        dy_c = float(p_out[1]) - float(p_in[1])
+        cl = math.hypot(dx_c, dy_c)
+        if cl <= 1e-6:
+            return None, None, 0.0
+        mid = (0.5 * (float(p_in[0]) + float(p_out[0])), 0.5 * (float(p_in[1]) + float(p_out[1])))
+        tx = -dy_c / cl
+        ty = dx_c / cl
+        ref_x = float(p_in[0]) - float(p_adj_in[0])
+        ref_y = float(p_in[1]) - float(p_adj_in[1])
+        if tx * ref_x + ty * ref_y < 0.0:
+            tx, ty = -tx, -ty
+        return mid, (tx, ty), cl
+
+    cap_start_mid_pt, cap_start_out_dir, cap_start_w = (
+        _square_cap_geom_k(inner_edge[0], outer_edge[0], inner_edge[1])
+        if (square_start and len(inner_edge) >= 2 and len(outer_edge) >= 2)
+        else (None, None, 0.0)
+    )
+    cap_end_mid_pt, cap_end_out_dir, cap_end_w = (
+        _square_cap_geom_k(inner_edge[-1], outer_edge[-1], inner_edge[-2])
+        if (square_end and len(inner_edge) >= 2 and len(outer_edge) >= 2)
+        else (None, None, 0.0)
+    )
+
     return {
         'kerb_mode': True,
         's_taper_start': s_ts,
@@ -2743,11 +2949,23 @@ def build_layby_footprint_on_kerb(
         's_taper_end': s_te,
         'side_sign': 1.0,
         'extra_width_m': ew,
+        'width_start_m': ws,
+        'width_end_m': we,
         'taper_length_m': 0.5 * (taper_s + taper_e),
         'taper_start_m': taper_s,
         'taper_end_m': taper_e,
         'square_start': square_start,
         'square_end': square_end,
+        'cap_start_mid_pt': cap_start_mid_pt,
+        'cap_end_mid_pt': cap_end_mid_pt,
+        'cap_start_out_dir': cap_start_out_dir,
+        'cap_end_out_dir': cap_end_out_dir,
+        'cap_start_inner_pt': inner_edge[0] if (square_start and inner_edge) else None,
+        'cap_start_outer_pt': outer_edge[0] if (square_start and outer_edge) else None,
+        'cap_end_inner_pt': inner_edge[-1] if (square_end and inner_edge) else None,
+        'cap_end_outer_pt': outer_edge[-1] if (square_end and outer_edge) else None,
+        'cap_start_width_m': cap_start_w if square_start else 0.0,
+        'cap_end_width_m': cap_end_w if square_end else 0.0,
         'sample_stations': sample_s,
         'center_pts': center_pts_sub,
         'inner_edge': inner_edge,
@@ -2768,6 +2986,7 @@ def weld_mesh_vertices_and_constraints(
     constraints: list,
     priority_flags: list = None,
     weld_tol_m: float = 0.35,
+    return_remap: bool = False,
 ) -> tuple:
     """
     Eliminate very-close-together seam vertices and overlapping/duplicate constrained
@@ -2778,11 +2997,14 @@ def weld_mesh_vertices_and_constraints(
       3. Splits any constrained edge (a, b) that passes within 0.45 * weld_tol_m of an
          intermediate welded vertex c into (a, c) + (c, b) so Sloan edge recovery never
          fights overlapping corridor/junction cap edges.
-    Returns (new_vx, new_vy, new_vz, new_constraints, welded_count).
+    Returns (new_vx, new_vy, new_vz, new_constraints, welded_count) or 6-tuple with
+    vertex remap array when return_remap=True.
     """
     n = len(vx)
     tol = float(weld_tol_m)
     if n == 0 or tol <= 1e-6:
+        if return_remap:
+            return list(vx), list(vy), list(vz), list(constraints), 0, list(range(n))
         return list(vx), list(vy), list(vz), list(constraints), 0
 
     tol2 = tol * tol
@@ -2902,6 +3124,8 @@ def weld_mesh_vertices_and_constraints(
             for i in range(len(chain) - 1):
                 _emit_edge(chain[i], chain[i + 1])
 
+    if return_remap:
+        return new_vx, new_vy, new_vz, final_edges, welded_count, remap
     return new_vx, new_vy, new_vz, final_edges, welded_count
 
 
@@ -3139,6 +3363,117 @@ def detect_same_type_junctions(
                             })
                         break
 
+    # C. Special Case: Footpath corridors junctioning onto Road corridors
+    fp_group = by_type.get('footpath') or []
+    rd_group = by_type.get('road') or []
+    if fp_group and rd_group:
+        for branch in fp_group:
+            b_pts = branch['pts']
+            b_w = max(0.5, float(branch.get('width_m', 2.5)))
+            b_len = polyline_length(b_pts)
+            if b_len < 1.5:
+                continue
+            for which_end in ('start', 'end'):
+                ep = b_pts[0] if which_end == 'start' else b_pts[-1]
+                if which_end == 'start':
+                    _x, _y, btx, bty = polyline_point_and_tangent_at_station(b_pts, min(2.0, b_len * 0.25))
+                else:
+                    _x, _y, tx_e, ty_e = polyline_point_and_tangent_at_station(
+                        b_pts, max(0.0, b_len - min(2.0, b_len * 0.25))
+                    )
+                    btx, bty = -tx_e, -ty_e
+
+                best_hit = None
+                best_d = float('inf')
+                for main in rd_group:
+                    m_pts = main['pts']
+                    m_w = max(0.5, float(main.get('width_m', 12.0)))
+                    proj = project_point_onto_polyline(m_pts, ep[0], ep[1])
+                    snap_tol = max(4.0, float(snap_multiplier) * (m_w + b_w))
+                    end_margin = max(1.0, m_w * 0.25)
+                    if proj['dist'] <= snap_tol and end_margin <= proj['station'] <= max(end_margin, proj['total_len'] - end_margin):
+                        if proj['dist'] < best_d:
+                            best_d = proj['dist']
+                            best_hit = (main, proj)
+
+                if best_hit is None:
+                    continue
+                main, proj = best_hit
+                pair_key = ('footpath_on_road', branch['id'], which_end, main['id'])
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+
+                m_w = max(0.5, float(main.get('width_m', 12.0)))
+                dot_mb = abs(btx * proj['tx'] + bty * proj['ty'])
+                ang_deg = math.degrees(math.acos(max(0.0, min(1.0, dot_mb))))
+                if ang_deg < 12.0:
+                    continue
+
+                j_kind = 'slip_lane' if ang_deg < 38.0 else 'junction'
+                fillet_r = max(1.0, min(float(default_fillet_radius_m), max(b_w * 1.25, 2.5)))
+                taper_l = max(fillet_r * 1.5, min(float(default_taper_length_m), max(6.0, b_w * 3.0)))
+                gap_to_ep = max(0.0, (ep[0] - proj['foot_x']) * btx + (ep[1] - proj['foot_y']) * bty)
+
+                apron = build_junction_apron(
+                    join_x=proj['foot_x'],
+                    join_y=proj['foot_y'],
+                    main_tx=proj['tx'],
+                    main_ty=proj['ty'],
+                    branch_out_tx=btx,
+                    branch_out_ty=bty,
+                    main_width_m=m_w,
+                    branch_width_m=b_w,
+                    fillet_radius_m=fillet_r,
+                    taper_length_m=taper_l,
+                    arc_segments=default_arc_segments,
+                    junction_kind=j_kind,
+                    fillet_left_m=fillet_r,
+                    fillet_right_m=fillet_r,
+                    stem_length_m=gap_to_ep,
+                )
+                if not apron or not apron.get('polygon_ring'):
+                    continue
+
+                meta = {
+                    'auto_generated': True,
+                    'anchor_kind': 'corridor',
+                    'corridor_type': 'footpath',
+                    'host_corridor_type': 'road',
+                    'main_id': main['id'],
+                    'branch_id': branch['id'],
+                    'branch_end': which_end,
+                    'join_x': proj['foot_x'],
+                    'join_y': proj['foot_y'],
+                    'main_station': proj['station'],
+                    'main_tx': proj['tx'],
+                    'main_ty': proj['ty'],
+                    'branch_out_tx': btx,
+                    'branch_out_ty': bty,
+                    'main_width_m': m_w,
+                    'branch_width_m': b_w,
+                    'stem_length_m': apron['stem_length_m'],
+                    'side_sign': apron['main_side_sign'],
+                }
+                detected.append({
+                    'junction_kind': j_kind,
+                    'corridor_type': 'footpath',
+                    'host_corridor_type': 'road',
+                    'fillet_radius_m': fillet_r,
+                    'fillet_left_m': fillet_r,
+                    'fillet_right_m': fillet_r,
+                    'stem_length_m': apron['stem_length_m'],
+                    'taper_length_m': taper_l,
+                    'extra_width_m': b_w,
+                    'outer_radius_m': 0.0,
+                    'arc_segments': int(default_arc_segments),
+                    'z_rule': 'blend',
+                    'island_surface': 'dsm',
+                    'apron': apron,
+                    'polygon_ring': apron['polygon_ring'],
+                    'anchor_meta': meta,
+                })
+
     return detected
 
 
@@ -3267,16 +3602,49 @@ def _sample_host_edge_arc(host_pts: list, s_from: float, s_to: float, half_host:
     return out
 
 
+def _pair_types_compatible(
+    type_a: str,
+    type_b: str,
+    kind_a: str = 'corridor',
+    kind_b: str = 'corridor',
+    junction_kind: str = 'junction',
+) -> bool:
+    """
+    Validate corridor-type compatibility for pair connections:
+      - Matching corridor types are always compatible.
+      - Special case (v4.7): a 'footpath' corridor can junction onto any 'road' host
+        element (corridor, bend, taper, layby, junction, or roundabout) in either click order.
+      - Tapered connectors & corridor bends remain strictly same-type only.
+    """
+    ta = str(type_a or 'road').strip().lower()
+    tb = str(type_b or 'road').strip().lower()
+    if ta == 'common_area' or tb == 'common_area':
+        return False
+    if ta == tb:
+        return True
+    if junction_kind in ('taper_connector', 'corridor_bend'):
+        return False
+    if ta == 'road' and tb == 'footpath' and kind_b == 'corridor':
+        return True
+    if tb == 'road' and ta == 'footpath' and kind_a == 'corridor':
+        return True
+    return False
+
+
 def detect_pair_roles(elem_a: dict, elem_b: dict) -> dict:
     """
     Intelligently assign Host vs Branch roles from any two selected elements:
-      - Corridor + Corridor
+      - Corridor + Corridor (special case: footpath + road ALWAYS assigns road=Host, footpath=Branch)
       - Bend / Taper / Layby / Junction + Corridor (in either click order; non-corridor is always Host)
       - Roundabout + Corridor (in either click order; Roundabout is always Host)
     Each element dict has: {'kind': 'corridor'|'roundabout'|'bend'|'taper'|'layby'|'junction', ...}.
     """
     ka = elem_a.get('kind', 'corridor')
     kb = elem_b.get('kind', 'corridor')
+    ta = str(elem_a.get('corridor_type', 'road')).strip().lower()
+    tb = str(elem_b.get('corridor_type', 'road')).strip().lower()
+    if ta != tb and not _pair_types_compatible(ta, tb, ka, kb, junction_kind='junction'):
+        return {}
     _host_only_kinds = ('bend', 'taper', 'layby', 'junction')
 
     if ka == 'roundabout' and kb == 'corridor':
@@ -3329,9 +3697,28 @@ def detect_pair_roles(elem_a: dict, elem_b: dict) -> dict:
             'conn_end_b': we,
         }
     elif ka == 'corridor' and kb == 'corridor':
-        # Check which corridor has an endpoint closest to the other corridor's body
         pa_pts = elem_a['pts']
         pb_pts = elem_b['pts']
+        # Special case: Footpath joining Road ALWAYS treats Road as Host and Footpath as Branch
+        if ta != tb and {ta, tb} == {'road', 'footpath'}:
+            host_e, br_e = (elem_a, elem_b) if ta == 'road' else (elem_b, elem_a)
+            b_pts = br_e['pts']
+            h_pts = host_e['pts']
+            p0 = project_point_onto_polyline(h_pts, b_pts[0][0], b_pts[0][1])
+            p1 = project_point_onto_polyline(h_pts, b_pts[-1][0], b_pts[-1][1])
+            we, init_st = ('start', p0['station']) if p0['dist'] <= p1['dist'] else ('end', p1['station'])
+            return {
+                'pair_type': 'corridor_pair',
+                'host': host_e,
+                'branch': br_e,
+                'branch_end': we,
+                'initial_landing_station': float(init_st),
+                'conn_elem_a': host_e,
+                'conn_elem_b': br_e,
+                'conn_end_a': 'end',
+                'conn_end_b': we,
+            }
+        # Same-type corridors: check which corridor has an endpoint closest to the other corridor's body
         candidates = []
         for host_e, br_e in ((elem_a, elem_b), (elem_b, elem_a)):
             b_pts = br_e['pts']
@@ -5350,6 +5737,8 @@ def regenerate_connection_geometry_from_meta(
     roundabout_records_lookup: dict = None,
     lead_tangent_m: float = None,
     trail_tangent_m: float = None,
+    width_start_m: float = None,
+    width_end_m: float = None,
 ) -> dict:
     """
     Recompute exact polygon outer ring (and optional inner hole ring for roundabouts
@@ -5379,6 +5768,8 @@ def regenerate_connection_geometry_from_meta(
     if kind == 'layby':
         ts_val = lead_tangent_m if lead_tangent_m is not None else meta.get('taper_start_m', taper_length_m)
         te_val = trail_tangent_m if trail_tangent_m is not None else meta.get('taper_end_m', taper_length_m)
+        ws_val = width_start_m if width_start_m is not None else meta.get('width_start_m', extra_width_m)
+        we_val = width_end_m if width_end_m is not None else meta.get('width_end_m', extra_width_m)
         k_pts = meta.get('parent_kerb_pts')
         if meta.get('kerb_mode') and k_pts and len(k_pts) >= 2:
             kc_pts = meta.get('parent_kerb_center_pts') or k_pts
@@ -5396,9 +5787,15 @@ def regenerate_connection_geometry_from_meta(
                 taper_length_m=taper_length_m,
                 taper_start_m=ts_val,
                 taper_end_m=te_val,
+                width_start_m=ws_val,
+                width_end_m=we_val,
             )
             if lb and lb.get('polygon_ring'):
-                return {'outer_ring': lb['polygon_ring'], 'holes': []}
+                return {
+                    'outer_ring': lb['polygon_ring'],
+                    'holes': [],
+                    'layby_solution': lb,
+                }
         pts = meta.get('parent_pts')
         if not pts and corridor_pts_lookup and meta.get('parent_id') in corridor_pts_lookup:
             pts = corridor_pts_lookup[meta['parent_id']]
@@ -5417,10 +5814,16 @@ def regenerate_connection_geometry_from_meta(
             parent_rhs_pts=meta.get('parent_rhs_pts'),
             taper_start_m=ts_val,
             taper_end_m=te_val,
+            width_start_m=ws_val,
+            width_end_m=we_val,
         )
         if not lb or not lb.get('polygon_ring'):
             return {}
-        return {'outer_ring': lb['polygon_ring'], 'holes': []}
+        return {
+            'outer_ring': lb['polygon_ring'],
+            'holes': [],
+            'layby_solution': lb,
+        }
 
     # v4.0 Pair-Driven Dual Roundabout Slip
     if kind == 'dual_roundabout_slip' or (meta.get('solver_version') == '4.0' and meta.get('pair_mode') == 'dual_roundabout_slip'):

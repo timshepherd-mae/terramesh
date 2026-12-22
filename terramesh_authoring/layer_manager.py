@@ -345,6 +345,8 @@ def ensure_fields_and_style_existing_layer(
         apply_polygon_area_style(
             layer,
             type_field=type_field,
+            grid_density_field=grid_density_field,
+            grid_rotation_field=grid_rotation_field,
             iface=iface,
         )
     configure_attribute_form_widgets(layer, type_field=type_field, z_rule_field=z_rule_field)
@@ -907,6 +909,19 @@ def _extract_corridors_and_roundabouts_for_migration(junc_layer, corridor_layer,
     return corridors, roundabouts
 
 
+_VALID_CONN_KINDS = {
+    'junction',
+    'slip_lane',
+    'roundabout',
+    'roundabout_arm',
+    'roundabout_slip',
+    'dual_roundabout_slip',
+    'layby',
+    'taper_connector',
+    'corridor_bend',
+}
+
+
 def promote_single_junction_feature(
     junc_layer: QgsVectorLayer,
     feat: QgsFeature,
@@ -918,12 +933,15 @@ def promote_single_junction_feature(
     Returns (changed: bool, new_j_kind: str, attr_updates: dict, new_meta: dict).
     """
     if junc_layer is None or not junc_layer.isValid() or feat is None:
-        return False, 'junction', {}, {}
+        return False, '', {}, {}
     fm = field_map or {}
     type_f = fm.get('type', 'corridor_type')
     names = set(feat.fields().names())
-    jk = str(feat['junction_kind']).strip().lower() if 'junction_kind' in names and feat['junction_kind'] else 'junction'
+    jk = str(feat['junction_kind']).strip().lower() if 'junction_kind' in names and feat['junction_kind'] else ''
     ct = str(feat[type_f]).strip().lower() if type_f in names and feat[type_f] else 'road'
+    # Never promote common-area polygons or polygon features lacking an explicit valid junction_kind
+    if ct == 'common_area' or jk not in _VALID_CONN_KINDS:
+        return False, '', {}, {}
     meta = parse_anchor_meta(feat['anchor_meta'] if 'anchor_meta' in names else '')
     g = feat.geometry()
     outer_pts, inner_pts = [], []
@@ -959,8 +977,10 @@ def upgrade_legacy_junction_features(
     pending_updates = []
     for feat in junc_layer.getFeatures():
         names = set(feat.fields().names())
-        jk = str(feat['junction_kind']).strip().lower() if 'junction_kind' in names and feat['junction_kind'] else 'junction'
+        jk = str(feat['junction_kind']).strip().lower() if 'junction_kind' in names and feat['junction_kind'] else ''
         ct = str(feat[type_f]).strip().lower() if type_f in names and feat[type_f] else 'road'
+        if ct == 'common_area' or jk not in _VALID_CONN_KINDS:
+            continue
         meta = parse_anchor_meta(feat['anchor_meta'] if 'anchor_meta' in names else '')
         was_v4 = str(meta.get('solver_version', '')) == '4.0'
         g = feat.geometry()

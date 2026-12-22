@@ -1,6 +1,6 @@
 # TerraMesh Corridor Authoring
 
-**Version:** 4.6.0 | **QGIS:** 3.28–4.99 (Qt5 & Qt6 safe via `qgis.PyQt`)  
+**Version:** 4.6.2 | **QGIS:** 3.28–4.99 (Qt5 & Qt6 safe via `qgis.PyQt`)  
 **Zero external pip dependencies** — uses QGIS built-in `osgeo.gdal`, `osgeo.ogr`, and `numpy`.
 
 ## Simplified 4-Tab Dock Workspace

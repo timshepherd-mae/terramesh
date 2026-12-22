@@ -56,6 +56,7 @@ from qgis.core import (
 from .junction_solver import (
     _composite_width_and_edge_at_station,
     _kerb_edge_at_station,
+    _map_kerb_member_station,
     _polyline_vertex_stations,
     build_composite_host_chain,
     build_junction_apron,
@@ -1303,16 +1304,62 @@ def build_adaptive_curvature_mesh(
     roundabout_records = []  # {'cx': float, 'cy': float, 'r_in': float, 'r_out': float, 'island_surface': str, 'zone': int}
     polygon_records = []     # {'exterior': [...], 'holes': [...], 'bbox': (...), 'zone': int}
 
-    def _add_breakline(pts_xyz: list, layer_name: str, corridor_type: str, role: str, closed: bool = False):
+    def _add_breakline(pts_xyz: list, layer_name: str, corridor_type: str, role: str, closed: bool = False, vert_ids: list = None):
         min_n = 3 if closed else 2
         if pts_xyz and len(pts_xyz) >= min_n:
-            breaklines.append({
+            rec = {
                 'pts_xyz': [(float(p[0]), float(p[1]), float(p[2])) for p in pts_xyz],
                 'layer_name': str(layer_name),
                 'corridor_type': str(corridor_type or 'road'),
                 'role': str(role or 'outer_edge'),
                 'closed': bool(closed),
-            })
+            }
+            if vert_ids is not None and len(vert_ids) == len(pts_xyz):
+                rec['vert_ids'] = [int(v) for v in vert_ids]
+            breaklines.append(rec)
+
+    def _add_breakline_vids(vids: list, layer_name: str, corridor_type: str, role: str, closed: bool = False):
+        if not vids:
+            return
+        dedup_ids = []
+        for vid in vids:
+            if vid is None:
+                continue
+            iv = int(vid)
+            if not dedup_ids or dedup_ids[-1] != iv:
+                dedup_ids.append(iv)
+        if closed and len(dedup_ids) >= 2 and dedup_ids[0] == dedup_ids[-1]:
+            dedup_ids.pop()
+        min_n = 3 if closed else 2
+        if len(dedup_ids) < min_n:
+            return
+        pts = [(vx[iv], vy[iv], vz[iv]) for iv in dedup_ids]
+        _add_breakline(pts, layer_name, corridor_type, role, closed=closed, vert_ids=dedup_ids)
+
+    def _finalize_breaklines_after_weld(remap_arr, cur_vx, cur_vy, cur_vz):
+        cleaned = []
+        for bl in breaklines:
+            vids = bl.get('vert_ids')
+            if vids is not None and remap_arr is not None:
+                new_ids = []
+                for old_v in vids:
+                    if 0 <= old_v < len(remap_arr):
+                        nv = int(remap_arr[old_v])
+                        if not new_ids or new_ids[-1] != nv:
+                            new_ids.append(nv)
+                if bl.get('closed') and len(new_ids) >= 2 and new_ids[0] == new_ids[-1]:
+                    new_ids.pop()
+                min_n = 3 if bl.get('closed') else 2
+                if len(new_ids) >= min_n:
+                    bl_out = dict(bl)
+                    bl_out['pts_xyz'] = [(float(cur_vx[iv]), float(cur_vy[iv]), float(cur_vz[iv])) for iv in new_ids]
+                    bl_out.pop('vert_ids', None)
+                    cleaned.append(bl_out)
+            else:
+                bl_out = dict(bl)
+                bl_out.pop('vert_ids', None)
+                cleaned.append(bl_out)
+        breaklines[:] = cleaned
 
     # 1A. Collect Corridor LineStrings into editable parametric records
     tramline_vert_start = len(vx)
@@ -1366,6 +1413,8 @@ def build_adaptive_curvature_mesh(
                     'cross_gaps': [],
                     'side_openings': [],
                     'extra_stations': [],
+                    'seam_pins': [],
+                    'emitted_intervals': [],
                     'laybys': [],
                 }
                 corridor_recs.append(rec)
@@ -1419,8 +1468,10 @@ def build_adaptive_curvature_mesh(
             if j_xform is not None:
                 geom.transform(j_xform)
 
-            j_kind = _safe_str(jf, 'junction_kind', 'junction')
+            j_kind = _safe_str(jf, 'junction_kind', '')
             c_type = _safe_str(jf, field_map.get('type', 'corridor_type'), 'road')
+            if c_type == 'common_area' or not j_kind:
+                continue
             fillet_r = max(0.5, _safe_float(jf, 'fillet_radius_m', default_fillet_radius))
             taper_l = max(2.0, _safe_float(jf, 'taper_length_m', 18.0))
             extra_w = max(0.5, _safe_float(jf, 'extra_width_m', 8.0))
@@ -1483,6 +1534,8 @@ def build_adaptive_curvature_mesh(
                 raw_lb_taper = max(0.0, _safe_float(jf, 'taper_length_m', 12.0))
                 taper_s = max(0.0, float(meta['taper_start_m'])) if 'taper_start_m' in meta else raw_lb_taper
                 taper_e = max(0.0, float(meta['taper_end_m'])) if 'taper_end_m' in meta else raw_lb_taper
+                width_s = max(0.5, float(meta['width_start_m'])) if 'width_start_m' in meta else extra_w
+                width_e = max(0.5, float(meta['width_end_m'])) if 'width_end_m' in meta else extra_w
                 layby_specs.append({
                     'fid': int(jf.id()),
                     'kerb_mode': bool(meta.get('kerb_mode', False)),
@@ -1503,7 +1556,9 @@ def build_adaptive_curvature_mesh(
                     'bay_side_pt': _tx_pt(bside_raw[0], bside_raw[1]) if (isinstance(bside_raw, (list, tuple)) and len(bside_raw) >= 2) else None,
                     'interior_pt': interior_pt,
                     'side_sign': float(meta.get('side_sign', 1.0)),
-                    'extra_width_m': extra_w,
+                    'extra_width_m': 0.5 * (width_s + width_e),
+                    'width_start_m': width_s,
+                    'width_end_m': width_e,
                     'taper_length_m': raw_lb_taper,
                     'taper_start_m': taper_s,
                     'taper_end_m': taper_e,
@@ -1625,6 +1680,7 @@ def build_adaptive_curvature_mesh(
                     'fillet_left_m': fillet_l,
                     'fillet_right_m': fillet_r_side,
                     'corridor_type': c_type,
+                    'host_corridor_type': str(meta.get('host_corridor_type', c_type)).strip().lower(),
                     'z_rule': z_rule,
                     'fixed_z': fixed_z_val,
                     'zone_code': zone_code,
@@ -1668,6 +1724,7 @@ def build_adaptive_curvature_mesh(
                 authored_junction_specs.append({
                     'junction_kind': j_kind if j_kind in ('junction', 'slip_lane') else 'junction',
                     'corridor_type': c_type,
+                    'host_corridor_type': str(meta.get('host_corridor_type', c_type)).strip().lower(),
                     'fillet_radius_m': fillet_r,
                     'fillet_left_m': fillet_l,
                     'fillet_right_m': fillet_r_side,
@@ -1740,6 +1797,7 @@ def build_adaptive_curvature_mesh(
             active_junctions.append({
                 'junction_kind': spec['junction_kind'],
                 'corridor_type': ctype,
+                'host_corridor_type': str(meta.get('host_corridor_type', ctype)).strip().lower(),
                 'fillet_radius_m': fr_auto,
                 'fillet_left_m': float(spec.get('fillet_left_m', fr_auto)),
                 'fillet_right_m': float(spec.get('fillet_right_m', fr_auto)),
@@ -1785,9 +1843,9 @@ def build_adaptive_curvature_mesh(
         v4_slips_for_rb = []
         handled_rb_ends = set()
 
-        # 1E-0. v4.0 Alignment-Driven Single & Dual Roundabout Slips
+        # 1E-0. v4.0 Alignment-Driven Single & Dual Roundabout Slips (including special case: footpath onto road)
         for sl in v4_rb_slips:
-            if sl['corridor_type'] != rb_ctype:
+            if not (sl['corridor_type'] == rb_ctype or (rb_ctype == 'road' and sl['corridor_type'] == 'footpath')):
                 continue
             same_rb = (
                 (rb_fid is not None and sl.get('rb_fid') == rb_fid)
@@ -1859,9 +1917,9 @@ def build_adaptive_curvature_mesh(
             })
             solved_v4_rb_slips += 1
 
-        # 1E-i. Attach legacy explicitly authored curved Roundabout Arms (radial OR eccentric split lanes)
+        # 1E-i. Attach legacy explicitly authored curved Roundabout Arms (radial OR eccentric split lanes; incl. footpath onto road)
         for arm in authored_rb_arms:
-            if arm['corridor_type'] != rb_ctype:
+            if not (arm['corridor_type'] == rb_ctype or (rb_ctype == 'road' and arm['corridor_type'] == 'footpath')):
                 continue
             same_rb = (
                 (rb_fid is not None and arm.get('rb_fid') == rb_fid)
@@ -1891,7 +1949,7 @@ def build_adaptive_curvature_mesh(
             if branch_c is None:
                 best_d = float('inf')
                 for c in corridor_recs:
-                    if c['corridor_type'] != rb_ctype:
+                    if c['corridor_type'] != arm['corridor_type']:
                         continue
                     for we in ('start', 'end'):
                         ep = c['pts'][0] if we == 'start' else c['pts'][-1]
@@ -1924,12 +1982,14 @@ def build_adaptive_curvature_mesh(
                 'z_branch_clip': z_branch_clip,
                 'z_rule': arm['z_rule'],
                 'fixed_z': arm['fixed_z'],
+                'corridor_type': arm['corridor_type'],
+                'zone_code': arm['zone_code'],
             })
             solved_rb_arms += 1
 
-        # 1E-ii. Auto-fillet remaining unauthored same-type corridors touching the roundabout ring
+        # 1E-ii. Auto-fillet remaining unauthored same-type (or footpath-onto-road) corridors touching the roundabout ring
         for c in corridor_recs:
-            if c['corridor_type'] != rb_ctype:
+            if not (c['corridor_type'] == rb_ctype or (rb_ctype == 'road' and c['corridor_type'] == 'footpath')):
                 continue
             snap_r = r_out + max(6.0, float(junction_snap_multiplier) * (w_ring + c['width_m']))
             pts = c['pts']
@@ -1987,6 +2047,8 @@ def build_adaptive_curvature_mesh(
                     'z_branch_clip': z_branch_clip,
                     'z_rule': 'blend',
                     'fixed_z': rb['fixed_z'],
+                    'corridor_type': c['corridor_type'],
+                    'zone_code': c['zone_code'],
                 })
 
         # Unified list of open outer-ring mouth arcs (CCW start -> end)
@@ -2067,8 +2129,8 @@ def build_adaptive_curvature_mesh(
                     constraints.append((outer_ids[i], outer_ids[j]))
 
             # 3D Breaklines for Roundabout inner kerb (closed) & outer kerb non-mouth arcs
-            _add_breakline(
-                [(vx[iid], vy[iid], vz[iid]) for iid in inner_ids],
+            _add_breakline_vids(
+                inner_ids,
                 'ISLAND_KERB',
                 rb_ctype,
                 'island_kerb',
@@ -2076,8 +2138,8 @@ def build_adaptive_curvature_mesh(
             )
             rb_edge_layer = f'ROUNDABOUT_{rb_ctype.upper()}_EDGE'
             if not any(outer_seg_open):
-                _add_breakline(
-                    [(vx[oid], vy[oid], vz[oid]) for oid in outer_ids],
+                _add_breakline_vids(
+                    outer_ids,
                     rb_edge_layer,
                     rb_ctype,
                     'outer_edge',
@@ -2089,14 +2151,14 @@ def build_adaptive_curvature_mesh(
                     j = (i + 1) % m_ang
                     if not outer_seg_open[i]:
                         if not cur_chain:
-                            cur_chain.append((vx[outer_ids[i]], vy[outer_ids[i]], vz[outer_ids[i]]))
-                        cur_chain.append((vx[outer_ids[j]], vy[outer_ids[j]], vz[outer_ids[j]]))
+                            cur_chain.append(outer_ids[i])
+                        cur_chain.append(outer_ids[j])
                     else:
                         if len(cur_chain) >= 2:
-                            _add_breakline(cur_chain, rb_edge_layer, rb_ctype, 'outer_edge', closed=False)
+                            _add_breakline_vids(cur_chain, rb_edge_layer, rb_ctype, 'outer_edge', closed=False)
                         cur_chain = []
                 if len(cur_chain) >= 2:
-                    _add_breakline(cur_chain, rb_edge_layer, rb_ctype, 'outer_edge', closed=False)
+                    _add_breakline_vids(cur_chain, rb_edge_layer, rb_ctype, 'outer_edge', closed=False)
 
             def _ring_z_at(target_ang: float) -> float:
                 best_idx = 0
@@ -2108,30 +2170,59 @@ def build_adaptive_curvature_mesh(
                         best_idx = idx_a
                 return ring_z[best_idx]
 
-            # Emit v4.0 Alignment-Driven Single & Dual Roundabout Slips (half-interval LHS/Centre/RHS Z-interpolation)
+            # Emit v4.0 Alignment-Driven Single & Dual Roundabout Slips (CL-driven Z married to ring rim & branch CL)
             for item in v4_slips_for_rb:
                 sl = item['spec']
                 sol = item['sol']
                 zb = item['z_branch_clip']
                 s_zr = sl['z_rule']
                 s_fz = sl['fixed_z']
-                s_edge_lyr = f'JUNCTION_{rb_ctype.upper()}_EDGE'
-                s_ctr_lyr = f'JUNCTION_{rb_ctype.upper()}_CENTER'
+                sl_ctype = sl.get('corridor_type', rb_ctype)
+                sl_zone = sl.get('zone_code', rb_zone)
+                s_edge_lyr = f'JUNCTION_{sl_ctype.upper()}_EDGE'
+                s_ctr_lyr = f'JUNCTION_{sl_ctype.upper()}_CENTER'
 
-                def _z_sl(z0: float, z1: float, u_val: float, px: float, py: float) -> float:
+                def _build_cl_raw_profile(cl_pts_2d, cl_u_list):
+                    if s_zr not in ('dtm', 'dsm') or not cl_pts_2d:
+                        return None, None
+                    raw_zs = [_sample_rule_z(s_zr, s_fz, cp[0], cp[1]) for cp in cl_pts_2d]
+                    us = [
+                        float(cl_u_list[i]) if (cl_u_list and i < len(cl_u_list)) else (float(i) / float(max(1, len(cl_pts_2d) - 1)))
+                        for i in range(len(cl_pts_2d))
+                    ]
+                    return us, raw_zs
+
+                def _interp_u_val(u_arr, z_arr, u_val):
+                    if not u_arr or not z_arr:
+                        return 0.0
+                    if u_val <= u_arr[0]:
+                        return z_arr[0]
+                    if u_val >= u_arr[-1]:
+                        return z_arr[-1]
+                    for idx_u in range(len(u_arr) - 1):
+                        if u_val <= u_arr[idx_u + 1] + 1e-9:
+                            du = u_arr[idx_u + 1] - u_arr[idx_u]
+                            f = max(0.0, min(1.0, (u_val - u_arr[idx_u]) / du)) if du > 1e-9 else 0.0
+                            return z_arr[idx_u] + (z_arr[idx_u + 1] - z_arr[idx_u]) * f
+                    return z_arr[-1]
+
+                def _z_sl(z0: float, z1: float, u_val: float, cl_prof=None) -> float:
                     if s_zr == 'fixed_z':
                         return s_fz
-                    if s_zr in ('dtm', 'dsm'):
-                        return _sample_rule_z(s_zr, s_fz, px, py)
-                    return z0 + (z1 - z0) * hermite_smooth(u_val)
+                    h = hermite_smooth(u_val)
+                    if s_zr in ('dtm', 'dsm') and cl_prof is not None and cl_prof[0]:
+                        u_arr, z_arr = cl_prof
+                        zc_u = _interp_u_val(u_arr, z_arr, u_val)
+                        return zc_u + (z0 - z_arr[0]) * (1.0 - h) + (z1 - z_arr[-1]) * h
+                    return z0 + (z1 - z0) * h
 
-                def _emit_chain(pts_2d, u_list, z0, z1, override_last_z=None):
+                def _emit_chain(pts_2d, u_list, z0, z1, override_last_z=None, cl_prof=None):
                     ids = []
                     xyz = []
                     n_c = len(pts_2d)
                     for k, (px, py) in enumerate(pts_2d):
                         uk = float(u_list[k]) if k < len(u_list) else (float(k) / float(max(1, n_c - 1)))
-                        zk = override_last_z if (override_last_z is not None and k == n_c - 1) else _z_sl(z0, z1, uk, px, py)
+                        zk = override_last_z if (override_last_z is not None and k == n_c - 1) else _z_sl(z0, z1, uk, cl_prof=cl_prof)
                         vid = _add_vertex(px, py, zk, priority=True)
                         ids.append(vid)
                         xyz.append((vx[vid], vy[vid], vz[vid]))
@@ -2145,20 +2236,21 @@ def build_adaptive_curvature_mesh(
                     zc0 = _ring_z_at(sol['ang_center'])
                     zr0 = _ring_z_at(sol['ang_right'])
                     u_p = sol['u_params']
-                    l_ids, l_xyz = _emit_chain(sol['lhs_pts'], u_p, zl0, zb)
-                    c_ids, c_xyz = _emit_chain(sol['center_pts'], u_p, zc0, zb)
-                    r_ids, r_xyz = _emit_chain(sol['rhs_pts'], u_p, zr0, zb)
+                    cl_prof_s = _build_cl_raw_profile(sol['center_pts'], u_p)
+                    l_ids, l_xyz = _emit_chain(sol['lhs_pts'], u_p, zl0, zb, cl_prof=cl_prof_s)
+                    c_ids, c_xyz = _emit_chain(sol['center_pts'], u_p, zc0, zb, cl_prof=cl_prof_s)
+                    r_ids, r_xyz = _emit_chain(sol['rhs_pts'], u_p, zr0, zb, cl_prof=cl_prof_s)
                     n_sync = min(len(l_ids), len(c_ids), len(r_ids))
                     for k in range(n_sync):
                         if l_ids[k] != c_ids[k]:
                             constraints.append((l_ids[k], c_ids[k]))
                         if c_ids[k] != r_ids[k]:
                             constraints.append((c_ids[k], r_ids[k]))
-                    _add_breakline(l_xyz, s_edge_lyr, rb_ctype, 'outer_edge', closed=False)
-                    _add_breakline(r_xyz, s_edge_lyr, rb_ctype, 'outer_edge', closed=False)
-                    _add_breakline(c_xyz, s_ctr_lyr, rb_ctype, 'centerline', closed=False)
-                    if l_xyz and c_xyz and r_xyz:
-                        _add_breakline([l_xyz[-1], c_xyz[-1], r_xyz[-1]], s_edge_lyr, rb_ctype, 'cap', closed=False)
+                    _add_breakline_vids(l_ids, s_edge_lyr, sl_ctype, 'outer_edge', closed=False)
+                    _add_breakline_vids(r_ids, s_edge_lyr, sl_ctype, 'outer_edge', closed=False)
+                    _add_breakline_vids(c_ids, s_ctr_lyr, sl_ctype, 'centerline', closed=False)
+                    if l_ids and c_ids and r_ids:
+                        _add_breakline_vids([l_ids[-1], c_ids[-1], r_ids[-1]], s_edge_lyr, sl_ctype, 'cap', closed=False)
                     ring_p = sol.get('polygon_ring') or []
                     if len(ring_p) >= 4:
                         ext_p = list(ring_p[:-1])
@@ -2168,7 +2260,7 @@ def build_adaptive_curvature_mesh(
                             'exterior': ext_p,
                             'holes': [],
                             'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
-                            'zone': rb_zone,
+                            'zone': sl_zone,
                         })
                 else:
                     # Dedicated Dual Roundabout Slip: 2 aligned outer edges + trimmed inner edges meeting at nose + splitter island hole
@@ -2179,26 +2271,28 @@ def build_adaptive_curvature_mesh(
                     z_rc0 = _ring_z_at(sol['ang_r_ctr'])
                     z_ri0 = _ring_z_at(sol['ang_r_in'])
 
-                    lo_ids, lo_xyz = _emit_chain(sol['l_out_pts'], sol['u_l'], z_lo0, zb)
-                    ro_ids, ro_xyz = _emit_chain(sol['r_out_pts'], sol['u_r'], z_ro0, zb)
-                    lc_ids, lc_xyz = _emit_chain(sol['l_ctr_pts'], sol['l_ctr_u'], z_lc0, zb)
-                    rc_ids, rc_xyz = _emit_chain(sol['r_ctr_pts'], sol['r_ctr_u'], z_rc0, zb)
+                    cl_prof_l = _build_cl_raw_profile(sol['l_ctr_pts'], sol['l_ctr_u'])
+                    cl_prof_r = _build_cl_raw_profile(sol['r_ctr_pts'], sol['r_ctr_u'])
+                    lo_ids, lo_xyz = _emit_chain(sol['l_out_pts'], sol['u_l'], z_lo0, zb, cl_prof=cl_prof_l)
+                    ro_ids, ro_xyz = _emit_chain(sol['r_out_pts'], sol['u_r'], z_ro0, zb, cl_prof=cl_prof_r)
+                    lc_ids, lc_xyz = _emit_chain(sol['l_ctr_pts'], sol['l_ctr_u'], z_lc0, zb, cl_prof=cl_prof_l)
+                    rc_ids, rc_xyz = _emit_chain(sol['r_ctr_pts'], sol['r_ctr_u'], z_rc0, zb, cl_prof=cl_prof_r)
 
-                    _add_breakline(lo_xyz, s_edge_lyr, rb_ctype, 'outer_edge', closed=False)
-                    _add_breakline(ro_xyz, s_edge_lyr, rb_ctype, 'outer_edge', closed=False)
-                    _add_breakline(lc_xyz, s_ctr_lyr, rb_ctype, 'centerline', closed=False)
-                    _add_breakline(rc_xyz, s_ctr_lyr, rb_ctype, 'centerline', closed=False)
+                    _add_breakline_vids(lo_ids, s_edge_lyr, sl_ctype, 'outer_edge', closed=False)
+                    _add_breakline_vids(ro_ids, s_edge_lyr, sl_ctype, 'outer_edge', closed=False)
+                    _add_breakline_vids(lc_ids, s_ctr_lyr, sl_ctype, 'centerline', closed=False)
+                    _add_breakline_vids(rc_ids, s_ctr_lyr, sl_ctype, 'centerline', closed=False)
 
                     hole_rings_rec = []
                     throat_ids = []
                     if sol.get('has_island') and sol.get('nose_pt') is not None:
                         nx_p, ny_p = sol['nose_pt']
                         z_nose = 0.5 * (
-                            _z_sl(z_li0, zb, float(sol['u_nose_l']), nx_p, ny_p)
-                            + _z_sl(z_ri0, zb, float(sol['u_nose_r']), nx_p, ny_p)
+                            _z_sl(z_li0, zb, float(sol['u_nose_l']), cl_prof=cl_prof_l)
+                            + _z_sl(z_ri0, zb, float(sol['u_nose_r']), cl_prof=cl_prof_r)
                         )
-                        li_ids, li_xyz = _emit_chain(sol['l_in_pts'], sol['l_in_u'], z_li0, zb, override_last_z=z_nose)
-                        ri_ids, ri_xyz = _emit_chain(sol['r_in_pts'], sol['r_in_u'], z_ri0, zb, override_last_z=z_nose)
+                        li_ids, li_xyz = _emit_chain(sol['l_in_pts'], sol['l_in_u'], z_li0, zb, override_last_z=z_nose, cl_prof=cl_prof_l)
+                        ri_ids, ri_xyz = _emit_chain(sol['r_in_pts'], sol['r_in_u'], z_ri0, zb, override_last_z=z_nose, cl_prof=cl_prof_r)
 
                         # Cross-rungs across each individual slip lane (strictly outside overlap zone)
                         for k in range(min(len(lo_ids), len(lc_ids), len(li_ids))):
@@ -2232,7 +2326,7 @@ def build_adaptive_curvature_mesh(
                             for k in range(len(throat_ids) - 1):
                                 if throat_ids[k] != throat_ids[k + 1]:
                                     constraints.append((throat_ids[k], throat_ids[k + 1]))
-                            _add_breakline(th_xyz, s_ctr_lyr, rb_ctype, 'centerline', closed=False)
+                            _add_breakline_vids(throat_ids, s_ctr_lyr, sl_ctype, 'centerline', closed=False)
 
                         # Closed splitter-island kerb breakline & polygon hole (retains DTM/DSM island terrain!)
                         isl_arc = sol.get('island_arc') or []
@@ -2242,7 +2336,7 @@ def build_adaptive_curvature_mesh(
                             isl_arc_xyz.append((ax_p, ay_p, _ring_z_at(ang_p)))
                         isl_loop_xyz = list(reversed(li_xyz)) + list(isl_arc_xyz[1:]) + list(ri_xyz[1:-1])
                         if len(isl_loop_xyz) >= 3:
-                            _add_breakline(isl_loop_xyz, 'ISLAND_KERB', rb_ctype, 'island_kerb', closed=True)
+                            _add_breakline(isl_loop_xyz, 'ISLAND_KERB', sl_ctype, 'island_kerb', closed=True)
                         isl_ring = sol.get('island_ring') or []
                         if len(isl_ring) >= 4:
                             hole_rings_rec.append(list(isl_ring[:-1]))
@@ -2254,10 +2348,10 @@ def build_adaptive_curvature_mesh(
                             constraints.append((lo_ids[-1], mid_b))
                         if mid_b != ro_ids[-1]:
                             constraints.append((mid_b, ro_ids[-1]))
-                        _add_breakline(
-                            [(vx[lo_ids[-1]], vy[lo_ids[-1]], vz[lo_ids[-1]]), (vx[mid_b], vy[mid_b], vz[mid_b]), (vx[ro_ids[-1]], vy[ro_ids[-1]], vz[ro_ids[-1]])],
+                        _add_breakline_vids(
+                            [lo_ids[-1], mid_b, ro_ids[-1]],
                             s_edge_lyr,
-                            rb_ctype,
+                            sl_ctype,
                             'cap',
                             closed=False,
                         )
@@ -2271,11 +2365,11 @@ def build_adaptive_curvature_mesh(
                             'exterior': ext_p,
                             'holes': hole_rings_rec,
                             'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
-                            'zone': rb_zone,
+                            'zone': sl_zone,
                             'island_surface': sl.get('island_surface', rb['island_surface']),
                         })
 
-            # Emit Hermite Z-blended legacy/auto approach bellmouth fillets
+            # Emit Hermite Z-blended legacy/auto approach bellmouth fillets (marrying ring rim Z to branch CL Z)
             for ap in approaches:
                 app = ap['app']
                 zl0 = _ring_z_at(ap['ang_left'])
@@ -2291,8 +2385,6 @@ def build_adaptive_curvature_mesh(
                 for k, (px, py) in enumerate(arc_l):
                     if ap_zr == 'fixed_z':
                         zk = ap_fz
-                    elif ap_zr in ('dtm', 'dsm'):
-                        zk = _sample_rule_z(ap_zr, ap_fz, px, py)
                     else:
                         u = float(k) / float(nl)
                         zk = zl0 + (zb - zl0) * hermite_smooth(u)
@@ -2301,8 +2393,6 @@ def build_adaptive_curvature_mesh(
                 for k, (px, py) in enumerate(arc_r):
                     if ap_zr == 'fixed_z':
                         zk = ap_fz
-                    elif ap_zr in ('dtm', 'dsm'):
-                        zk = _sample_rule_z(ap_zr, ap_fz, px, py)
                     else:
                         u = float(k) / float(nr)
                         zk = zr0 + (zb - zr0) * hermite_smooth(u)
@@ -2315,11 +2405,13 @@ def build_adaptive_curvature_mesh(
                         constraints.append((rid_seq[k], rid_seq[k + 1]))
                 if lid_seq and rid_seq and lid_seq[-1] != rid_seq[-1]:
                     constraints.append((lid_seq[-1], rid_seq[-1]))
-                j_e_lyr = f'JUNCTION_{rb_ctype.upper()}_EDGE'
-                _add_breakline([(vx[i], vy[i], vz[i]) for i in lid_seq], j_e_lyr, rb_ctype, 'outer_edge', closed=False)
-                _add_breakline([(vx[i], vy[i], vz[i]) for i in rid_seq], j_e_lyr, rb_ctype, 'outer_edge', closed=False)
+                ap_ctype = ap.get('corridor_type', rb_ctype)
+                ap_zone = ap.get('zone_code', rb_zone)
+                j_e_lyr = f'JUNCTION_{ap_ctype.upper()}_EDGE'
+                _add_breakline_vids(lid_seq, j_e_lyr, ap_ctype, 'outer_edge', closed=False)
+                _add_breakline_vids(rid_seq, j_e_lyr, ap_ctype, 'outer_edge', closed=False)
                 if lid_seq and rid_seq:
-                    _add_breakline([(vx[lid_seq[-1]], vy[lid_seq[-1]], vz[lid_seq[-1]]), (vx[rid_seq[-1]], vy[rid_seq[-1]], vz[rid_seq[-1]])], j_e_lyr, rb_ctype, 'cap', closed=False)
+                    _add_breakline_vids([lid_seq[-1], rid_seq[-1]], j_e_lyr, ap_ctype, 'cap', closed=False)
                 ring_p = app.get('polygon_ring') or []
                 if len(ring_p) >= 4:
                     ext_p = list(ring_p[:-1])
@@ -2329,7 +2421,7 @@ def build_adaptive_curvature_mesh(
                         'exterior': ext_p,
                         'holes': [],
                         'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
-                        'zone': rb_zone,
+                        'zone': ap_zone,
                     })
 
             roundabout_records.append({
@@ -2380,6 +2472,8 @@ def build_adaptive_curvature_mesh(
             'corr_a': corr_a,
             'corr_b': corr_b,
             'side_openings': [],
+            'lhs_extra_s': [],
+            'rhs_extra_s': [],
         }
         pending_v4_taper_connectors.append(ptc_entry)
         c_pts = list(sol.get('center_pts') or [])
@@ -2473,6 +2567,8 @@ def build_adaptive_curvature_mesh(
             'corr_a': corr_a,
             'corr_b': corr_b,
             'side_openings': [],
+            'lhs_extra_s': [],
+            'rhs_extra_s': [],
         }
         pending_v4_corridor_bends.append(pcb_entry)
         c_pts = list(sol.get('center_pts') or [])
@@ -2525,20 +2621,32 @@ def build_adaptive_curvature_mesh(
                 ml = mesh_link_by_id.get(ov['id'])
                 if ml is not None and ml.get('pending_ref') is not None:
                     ml['pending_ref']['side_openings'].append((ov['local_lo'], ov['local_hi'], ov['side_sign']))
+                    ekey = 'lhs_extra_s' if float(ov['side_sign']) >= 0.0 else 'rhs_extra_s'
+                    ml['pending_ref'].setdefault(ekey, []).append(ov['local_lo'])
+                    ml['pending_ref'].setdefault(ekey, []).append(ov['local_hi'])
         if extra_chain_stations:
             for m in members_list:
-                if m['piece_kind'] != 'corridor':
-                    continue
-                mc = corridor_by_id.get(m['id'])
-                if mc is None:
-                    continue
                 ms0, ms1 = float(m['s_start']), float(m['s_end'])
                 orig_l = float(m['orig_len'])
                 c_off = float(m.get('clip_start', 0.0))
-                for sv in extra_chain_stations:
-                    if ms0 - 1e-3 <= sv <= ms1 + 1e-3:
-                        loc = (orig_l - (sv - ms0)) if m['reversed'] else (sv - ms0)
-                        mc['extra_stations'].append(c_off + max(0.0, min(orig_l, loc)))
+                if m['piece_kind'] == 'corridor':
+                    mc = corridor_by_id.get(m['id'])
+                    if mc is None:
+                        continue
+                    for sv in extra_chain_stations:
+                        if ms0 - 1e-3 <= sv <= ms1 + 1e-3:
+                            loc = (orig_l - (sv - ms0)) if m['reversed'] else (sv - ms0)
+                            mc['extra_stations'].append(c_off + max(0.0, min(orig_l, loc)))
+                else:
+                    ml = mesh_link_by_id.get(m['id'])
+                    if ml is None or ml.get('pending_ref') is None:
+                        continue
+                    loc_sgn = (-side_sgn) if m.get('reversed') else side_sgn
+                    ekey = 'lhs_extra_s' if float(loc_sgn) >= 0.0 else 'rhs_extra_s'
+                    for sv in extra_chain_stations:
+                        if ms0 - 1e-3 <= sv <= ms1 + 1e-3:
+                            loc = (orig_l - (sv - ms0)) if m['reversed'] else (sv - ms0)
+                            ml['pending_ref'].setdefault(ekey, []).append(max(0.0, min(orig_l, loc)))
         return overlaps
 
     # 1F-b/c. v4.6 Unified Topological Kerb-Boundary Solve for Laybys & Pair Corridor Junctions
@@ -2565,7 +2673,14 @@ def build_adaptive_curvature_mesh(
     lb_graph_junc_lhs_opens = {}
     lb_graph_junc_rhs_opens = {}
 
-    def _register_kerb_chain_openings(members_list, s_lo_val, s_hi_val, extra_kerb_stations=None, for_layby_overlay=False):
+    def _register_kerb_chain_openings(
+        members_list,
+        s_lo_val,
+        s_hi_val,
+        extra_kerb_stations=None,
+        for_layby_overlay=False,
+        kerb_chain=None,
+    ):
         overlaps = map_kerb_interval_to_members(members_list, s_lo_val, s_hi_val)
         for ov in overlaps:
             pk = ov['piece_kind']
@@ -2578,6 +2693,15 @@ def build_adaptive_curvature_mesh(
                         mc['side_openings'].append((ov['local_lo'], ov['local_hi'], ov['side_sign']))
                         mc['extra_stations'].append(ov['local_lo'])
                         mc['extra_stations'].append(ov['local_hi'])
+                        if kerb_chain is not None:
+                            ks_lo = ov.get('kerb_s_lo')
+                            ks_hi = ov.get('kerb_s_hi')
+                            if ks_lo is not None:
+                                ex_a, ey_a, *_ = _kerb_edge_at_station(kerb_chain, float(ks_lo))
+                                mc['seam_pins'].append((float(ov['local_lo']), float(ov['side_sign']), float(ex_a), float(ey_a)))
+                            if ks_hi is not None:
+                                ex_b, ey_b, *_ = _kerb_edge_at_station(kerb_chain, float(ks_hi))
+                                mc['seam_pins'].append((float(ov['local_hi']), float(ov['side_sign']), float(ex_b), float(ey_b)))
             elif pk in ('bend', 'taper'):
                 if for_layby_overlay:
                     lb_graph_link_opens.setdefault(ov['id'], []).append((ov['local_lo'], ov['local_hi'], ov['side_sign']))
@@ -2585,6 +2709,9 @@ def build_adaptive_curvature_mesh(
                     ml = mesh_link_by_id.get(ov['id'])
                     if ml is not None and ml.get('pending_ref') is not None:
                         ml['pending_ref']['side_openings'].append((ov['local_lo'], ov['local_hi'], ov['side_sign']))
+                        ekey = 'lhs_extra_s' if float(ov['side_sign']) >= 0.0 else 'rhs_extra_s'
+                        ml['pending_ref'].setdefault(ekey, []).append(float(ov['local_lo']))
+                        ml['pending_ref'].setdefault(ekey, []).append(float(ov['local_hi']))
             elif pk == 'junction_lhs':
                 pj = solved_pair_junc_by_id.get(ov['id']) or solved_pair_junc_by_fid.get(ov['fid'])
                 if pj is not None:
@@ -2618,18 +2745,19 @@ def build_adaptive_curvature_mesh(
             for m in (members_list or []):
                 ms0 = float(m['s_start'])
                 ms1 = float(m['s_end'])
-                span_m = max(1e-6, ms1 - ms0)
-                ls0 = float(m['local_s0'])
-                ls1 = float(m['local_s1'])
                 pk = m.get('piece_kind', 'corridor')
                 for sv in extra_kerb_stations:
                     if ms0 - 1e-3 <= sv <= ms1 + 1e-3:
-                        f = max(0.0, min(1.0, (float(sv) - ms0) / span_m))
-                        loc_s = ls0 + (ls1 - ls0) * f
+                        loc_s = _map_kerb_member_station(m, float(sv))
                         if pk == 'corridor':
                             mc = corridor_by_id.get(m['id'])
                             if mc is not None:
                                 mc['extra_stations'].append(float(loc_s))
+                        elif pk in ('bend', 'taper'):
+                            ml = mesh_link_by_id.get(m['id'])
+                            if ml is not None and ml.get('pending_ref') is not None:
+                                ekey = 'lhs_extra_s' if float(m.get('side_sign', 1.0)) >= 0.0 else 'rhs_extra_s'
+                                ml['pending_ref'].setdefault(ekey, []).append(float(loc_s))
                         elif pk == 'junction_lhs':
                             pj = solved_pair_junc_by_id.get(m['id']) or solved_pair_junc_by_fid.get(m.get('fid'))
                             if pj is not None and pj.get('pending_ref') is not None:
@@ -2792,7 +2920,7 @@ def build_adaptive_curvature_mesh(
                     if ref_b is None:
                         ref_b = (ebx, eby)
                     if ref_side is None:
-                        emx, emy, etx, ety, _cx0, _cy0, _hw0 = _composite_width_and_edge_at_station(
+                        emx, emy, _cx0, _cy0, etx, ety, _hw0 = _composite_width_and_edge_at_station(
                             p0_pts, 0.5 * (float(lb['s_bay_start']) + float(lb['s_bay_end'])), pw0, sgn0,
                             widths=lb.get('parent_widths'), lhs_pts=lb.get('parent_lhs_pts'), rhs_pts=lb.get('parent_rhs_pts'),
                         )
@@ -2804,6 +2932,8 @@ def build_adaptive_curvature_mesh(
             raw_ts = float(lb.get('taper_start_m', lb.get('taper_length_m', 12.0)))
             raw_te = float(lb.get('taper_end_m', lb.get('taper_length_m', 12.0)))
             ew_val = max(0.5, float(lb['extra_width_m']))
+            ws_val = max(0.5, float(lb.get('width_start_m', ew_val)))
+            we_val = max(0.5, float(lb.get('width_end_m', ew_val)))
 
             if lb_kerb_chain is not None and len(lb_kerb_chain.get('edge_pts') or []) >= 2:
                 e_pts = lb_kerb_chain['edge_pts']
@@ -2817,16 +2947,19 @@ def build_adaptive_curvature_mesh(
                 if sa > sb:
                     sa, sb = sb, sa
                     raw_ts, raw_te = raw_te, raw_ts
+                    ws_val, we_val = we_val, ws_val
                 taper_s = 0.0 if raw_ts < 0.25 else max(0.0, raw_ts)
                 taper_e = 0.0 if raw_te < 0.25 else max(0.0, raw_te)
                 lb_sol = build_layby_footprint_on_kerb(
                     kerb_chain=lb_kerb_chain,
                     s_bay_start=sa,
                     s_bay_end=sb,
-                    extra_width_m=ew_val,
+                    extra_width_m=0.5 * (ws_val + we_val),
                     taper_length_m=0.5 * (taper_s + taper_e),
                     taper_start_m=taper_s,
                     taper_end_m=taper_e,
+                    width_start_m=ws_val,
+                    width_end_m=we_val,
                 )
                 if not lb_sol or not lb_sol.get('polygon_ring'):
                     continue
@@ -2851,7 +2984,9 @@ def build_adaptive_curvature_mesh(
                     'id': f"layby_{lb['fid']}",
                     'fid': lb['fid'],
                     'corridor_type': lb['corridor_type'],
-                    'width_m': ew_val,
+                    'width_m': 0.5 * (ws_val + we_val),
+                    'width_start_m': ws_val,
+                    'width_end_m': we_val,
                     'outer_edge': list(lb_sol['outer_edge']),
                     'inner_edge': list(lb_sol['inner_edge']),
                     'outer_boundary_pts': list(lb_sol.get('outer_boundary_pts') or lb_sol['outer_edge']),
@@ -2879,6 +3014,7 @@ def build_adaptive_curvature_mesh(
                 if sa > sb:
                     sa, sb = sb, sa
                     raw_ts, raw_te = raw_te, raw_ts
+                    ws_val, we_val = we_val, ws_val
                 taper_s = 0.0 if raw_ts < 0.25 else max(0.0, raw_ts)
                 taper_e = 0.0 if raw_te < 0.25 else max(0.0, raw_te)
                 s_sgn = 1.0 if float(lb['side_sign']) >= 0.0 else -1.0
@@ -2888,13 +3024,15 @@ def build_adaptive_curvature_mesh(
                     s_bay_start=sa,
                     s_bay_end=sb,
                     side_sign=s_sgn,
-                    extra_width_m=ew_val,
+                    extra_width_m=0.5 * (ws_val + we_val),
                     taper_length_m=0.5 * (taper_s + taper_e),
                     parent_widths=lb.get('parent_widths'),
                     parent_lhs_pts=lb.get('parent_lhs_pts'),
                     parent_rhs_pts=lb.get('parent_rhs_pts'),
                     taper_start_m=taper_s,
                     taper_end_m=taper_e,
+                    width_start_m=ws_val,
+                    width_end_m=we_val,
                 )
                 if lb_sol and lb_sol.get('polygon_ring'):
                     pending_composite_laybys.append({
@@ -2904,6 +3042,7 @@ def build_adaptive_curvature_mesh(
                         'kerb_chain': None,
                         'outer_openings': [],
                         'outer_extra_s': [],
+                        'lbr': None,
                     })
             continue
 
@@ -2938,13 +3077,18 @@ def build_adaptive_curvature_mesh(
         bgap = branch_c['sample_gap_m'] if branch_c is not None else vj['branch_sample_gap_m']
         excl_ids = {branch_c['id']} if branch_c is not None else None
 
+        host_ctype = str(
+            (host_seed.get('corridor_type') if host_seed is not None else None)
+            or vj.get('host_corridor_type')
+            or vj['corridor_type']
+        ).strip().lower()
         c_views, l_views, j_views = _kerb_graph_inputs_with_laybys()
         kerb_chains_j = build_kerb_boundary_graph(
             c_views,
             l_views,
             j_views,
             solved_layby_recs,
-            corridor_type=vj['corridor_type'],
+            corridor_type=host_ctype,
             include_laybys=True,
             exclude_corridor_ids=excl_ids,
         )
@@ -2969,14 +3113,14 @@ def build_adaptive_curvature_mesh(
             if vj.get('landing_pt') is not None:
                 lp0 = vj['landing_pt']
                 kc_fb, _ = select_nearest_kerb_chain_for_point(
-                    kerb_chains_j, float(lp0[0]), float(lp0[1]), corridor_type=vj['corridor_type']
+                    kerb_chains_j, float(lp0[0]), float(lp0[1]), corridor_type=host_ctype
                 )
                 if kc_fb and len(kc_fb.get('edge_pts') or []) >= 2:
                     host_kerb_chain = kc_fb
             else:
                 bep = b_pts[0] if vj['branch_end'] == 'start' else b_pts[-1]
                 kc_fb, _ = select_nearest_kerb_chain_for_point(
-                    kerb_chains_j, float(bep[0]), float(bep[1]), corridor_type=vj['corridor_type']
+                    kerb_chains_j, float(bep[0]), float(bep[1]), corridor_type=host_ctype
                 )
                 if kc_fb and len(kc_fb.get('edge_pts') or []) >= 2:
                     host_kerb_chain = kc_fb
@@ -3015,6 +3159,7 @@ def build_adaptive_curvature_mesh(
                     float(sol['host_s_right']),
                 ],
                 for_layby_overlay=False,
+                kerb_chain=host_kerb_chain,
             )
             if branch_c is not None:
                 req_clip = max(0.0, float(sol['branch_clip_dist']))
@@ -3179,29 +3324,24 @@ def build_adaptive_curvature_mesh(
             mc = corridor_by_id.get(ov0['id'])
             if mc is not None:
                 m_meta = ov0.get('member') or {}
-                ms0 = float(m_meta.get('s_start', 0.0))
-                ms1 = float(m_meta.get('s_end', 1.0))
-                span_m = max(1e-6, ms1 - ms0)
-                ls0 = float(m_meta.get('local_s0', 0.0))
-                ls1 = float(m_meta.get('local_s1', 0.0))
-
-                def _map_k_to_c(ks):
-                    f = max(0.0, min(1.0, (float(ks) - ms0) / span_m))
-                    return ls0 + (ls1 - ls0) * f
-
-                c_ts = _map_k_to_c(lb_sol['s_taper_start'])
-                c_sa = _map_k_to_c(lb_sol['s_bay_start'])
-                c_sb = _map_k_to_c(lb_sol['s_bay_end'])
-                c_te = _map_k_to_c(lb_sol['s_taper_end'])
+                c_ts = _map_kerb_member_station(m_meta, lb_sol['s_taper_start'])
+                c_sa = _map_kerb_member_station(m_meta, lb_sol['s_bay_start'])
+                c_sb = _map_kerb_member_station(m_meta, lb_sol['s_bay_end'])
+                c_te = _map_kerb_member_station(m_meta, lb_sol['s_taper_end'])
+                ws_i = max(0.5, float(lb_sol.get('width_start_m', lb['extra_width_m'])))
+                we_i = max(0.5, float(lb_sol.get('width_end_m', lb['extra_width_m'])))
                 if c_ts > c_te:
                     c_ts, c_sa, c_sb, c_te = c_te, c_sb, c_sa, c_ts
+                    ws_i, we_i = we_i, ws_i
                 mc['laybys'].append({
                     's_taper_start': float(c_ts),
                     's_bay_start': float(c_sa),
                     's_bay_end': float(c_sb),
                     's_taper_end': float(c_te),
                     'side_sign': float(ov0['side_sign']),
-                    'extra_width_m': max(0.5, float(lb['extra_width_m'])),
+                    'extra_width_m': 0.5 * (ws_i + we_i),
+                    'width_start_m': ws_i,
+                    'width_end_m': we_i,
                 })
                 for st_val in (c_ts, c_sa, c_sb, c_te):
                     mc['extra_stations'].append(float(st_val))
@@ -3216,6 +3356,7 @@ def build_adaptive_curvature_mesh(
                 lb_sol['s_taper_end'],
                 extra_kerb_stations=lb_sol.get('sample_stations'),
                 for_layby_overlay=False,
+                kerb_chain=kc_lb,
             )
         pending_composite_laybys.append({
             'lb': lb,
@@ -3224,6 +3365,7 @@ def build_adaptive_curvature_mesh(
             'kerb_chain': kc_lb,
             'outer_openings': list(lbr.get('outer_openings') or []),
             'outer_extra_s': list(lbr.get('outer_extra_s') or []),
+            'lbr': lbr,
         })
 
     pending_aprons = []
@@ -3233,11 +3375,12 @@ def build_adaptive_curvature_mesh(
         jx, jy = js['join_x'], js['join_y']
         j_ctype = js['corridor_type']
 
-        # Fallback resolution by proximity on same-type corridors for manually placed junctions
+        j_host_ctype = str(js.get('host_corridor_type', j_ctype)).strip().lower()
+        # Fallback resolution by proximity on host-type corridors for manually placed junctions
         if main_c is None:
             best_d = float('inf')
             for c in corridor_recs:
-                if c['corridor_type'] != j_ctype:
+                if c['corridor_type'] != j_host_ctype:
                     continue
                 p = project_point_onto_polyline(c['pts'], jx, jy)
                 if p['dist'] < best_d:
@@ -3325,7 +3468,77 @@ def build_adaptive_curvature_mesh(
             's_join': s_join,
         })
 
-    # 1G. Emit Clipped, Layby-Flared & Junction-Split Corridor Tramlines
+    # 1F-cap. Detect corridors docked flush onto squared-off layby end caps so they share exact
+    # cap corner vertices, parent-CL-driven elevation, and open throat breaklines!
+    for pcl in pending_composite_laybys:
+        lb_d = pcl['lb']
+        sol_d = pcl['sol']
+        in_pts_d = sol_d.get('inner_edge') or []
+        out_pts_d = sol_d.get('outer_edge') or []
+        ctr_pts_d = sol_d.get('center_pts') or []
+        n_d = min(len(in_pts_d), len(out_pts_d), len(ctr_pts_d))
+        if n_d < 2:
+            continue
+        p_seed_d = pcl.get('parent_seed')
+        p_zr_d = p_seed_d['z_rule'] if (p_seed_d is not None and 'z_rule' in p_seed_d) else 'dtm'
+        p_fz_d = p_seed_d['fixed_z'] if (p_seed_d is not None and 'fixed_z' in p_seed_d) else median_dtm
+        # Exact outer boundary station length matching _emit_composite_layby_entry
+        b_pts_d = []
+        if sol_d.get('square_start'):
+            b_pts_d.append((float(in_pts_d[0][0]), float(in_pts_d[0][1])))
+        for k_b in range(n_d):
+            b_pts_d.append((float(out_pts_d[k_b][0]), float(out_pts_d[k_b][1])))
+        if sol_d.get('square_end'):
+            b_pts_d.append((float(in_pts_d[-1][0]), float(in_pts_d[-1][1])))
+        tot_b_d = polyline_length(b_pts_d)
+        lb_ctype_d = lb_d['corridor_type']
+        cap_defs = []
+        if sol_d.get('square_start'):
+            cap_defs.append(('start', in_pts_d[0], out_pts_d[0], ctr_pts_d[0]))
+        if sol_d.get('square_end'):
+            cap_defs.append(('end', in_pts_d[-1], out_pts_d[-1], ctr_pts_d[-1]))
+        for (cap_tag, p_in_c, p_out_c, p_ctr_c) in cap_defs:
+            cap_w = math.hypot(p_out_c[0] - p_in_c[0], p_out_c[1] - p_in_c[1])
+            if cap_w < 0.4:
+                continue
+            cap_mx = 0.5 * (float(p_in_c[0]) + float(p_out_c[0]))
+            cap_my = 0.5 * (float(p_in_c[1]) + float(p_out_c[1]))
+            if lb_d.get('z_rule') == 'fixed_z':
+                cap_z_val = float(lb_d.get('fixed_z', median_dtm))
+            else:
+                cap_z_val = float(_sample_rule_z(p_zr_d, p_fz_d, float(p_ctr_c[0]), float(p_ctr_c[1])))
+            tol_pos = max(0.85, 0.35 * cap_w)
+            tol_w = max(0.85, 0.35 * cap_w)
+            for c_att in corridor_recs:
+                if not (c_att['corridor_type'] == lb_ctype_d or (lb_ctype_d == 'road' and c_att['corridor_type'] == 'footpath')):
+                    continue
+                if abs(c_att['width_m'] - cap_w) > tol_w:
+                    continue
+                matched_end = None
+                if float(c_att['clip_start']) <= 0.1 and math.hypot(c_att['pts'][0][0] - cap_mx, c_att['pts'][0][1] - cap_my) <= tol_pos:
+                    matched_end = 'start'
+                elif float(c_att['clip_end']) <= 0.1 and math.hypot(c_att['pts'][-1][0] - cap_mx, c_att['pts'][-1][1] - cap_my) <= tol_pos:
+                    matched_end = 'end'
+                if matched_end is None:
+                    continue
+                dock_rec = {
+                    'z': cap_z_val,
+                    'p_a': (float(p_in_c[0]), float(p_in_c[1])),
+                    'p_b': (float(p_out_c[0]), float(p_out_c[1])),
+                    'vids': [],
+                }
+                if matched_end == 'start':
+                    c_att['start_cap_dock'] = dock_rec
+                else:
+                    c_att['end_cap_dock'] = dock_rec
+                if cap_tag == 'start':
+                    pcl['outer_openings'].append((0.0, float(cap_w)))
+                    pcl.setdefault('docked_start_docks', []).append(dock_rec)
+                else:
+                    pcl['outer_openings'].append((max(0.0, float(tot_b_d) - float(cap_w)), float(tot_b_d)))
+                    pcl.setdefault('docked_end_docks', []).append(dock_rec)
+
+    # 1G. Emit Clipped, Layby-Flared & Junction-Split Corridor Tramlines (PRIMARY Z-Level Drivers: CL -> Edges)
     for c in corridor_recs:
         tot = c['total_len']
         s_start = max(0.0, float(c['clip_start']))
@@ -3348,6 +3561,7 @@ def build_adaptive_curvature_mesh(
             intervals = next_iv
 
         half_base = c['width_m'] * 0.5
+        seam_pins = list(c.get('seam_pins') or [])
         for (ia, ib) in intervals:
             sub_pts = clip_polyline_ends(c['pts'], ia, tot - ib)
             if len(sub_pts) < 2:
@@ -3371,6 +3585,8 @@ def build_adaptive_curvature_mesh(
                         lb['s_bay_end'],
                         lb['s_taper_end'],
                         lb['extra_width_m'],
+                        width_start_m=lb.get('width_start_m'),
+                        width_end_m=lb.get('width_end_m'),
                     )
                     if dw > 1e-5:
                         if lb['side_sign'] >= 0.0:
@@ -3381,21 +3597,80 @@ def build_adaptive_curvature_mesh(
                 right_hw.append(rw)
 
             left_pts, right_pts = build_variable_offset_tramlines(center_pts, left_hw, right_hw, bounds)
+
+            # Snap opening boundary edge vertices to exact kerb-chain seam coordinates when within corner tolerance
+            if seam_pins:
+                for idx_pt, ls in enumerate(local_st):
+                    gs = ia + ls
+                    for (pin_s, pin_sgn, pin_x, pin_y) in seam_pins:
+                        if abs(gs - pin_s) <= 0.05:
+                            if pin_sgn >= 0.0:
+                                if math.hypot(left_pts[idx_pt][0] - pin_x, left_pts[idx_pt][1] - pin_y) <= 2.5:
+                                    left_pts[idx_pt] = (pin_x, pin_y)
+                            else:
+                                if math.hypot(right_pts[idx_pt][0] - pin_x, right_pts[idx_pt][1] - pin_y) <= 2.5:
+                                    right_pts[idx_pt] = (pin_x, pin_y)
+
+            start_dock = c.get('start_cap_dock') if ia <= 0.05 else None
+            end_dock = c.get('end_cap_dock') if (tot - ib) <= 0.05 else None
+            snap_dock_tol = max(1.5, 0.45 * c['width_m'])
+            if start_dock is not None:
+                pa_d, pb_d = start_dock['p_a'], start_dock['p_b']
+                d_aa = math.hypot(left_pts[0][0] - pa_d[0], left_pts[0][1] - pa_d[1]) + math.hypot(right_pts[0][0] - pb_d[0], right_pts[0][1] - pb_d[1])
+                d_ab = math.hypot(left_pts[0][0] - pb_d[0], left_pts[0][1] - pb_d[1]) + math.hypot(right_pts[0][0] - pa_d[0], right_pts[0][1] - pa_d[1])
+                t_l, t_r = (pa_d, pb_d) if d_aa <= d_ab else (pb_d, pa_d)
+                if math.hypot(left_pts[0][0] - t_l[0], left_pts[0][1] - t_l[1]) <= snap_dock_tol:
+                    left_pts[0] = t_l
+                if math.hypot(right_pts[0][0] - t_r[0], right_pts[0][1] - t_r[1]) <= snap_dock_tol:
+                    right_pts[0] = t_r
+            if end_dock is not None:
+                pa_d, pb_d = end_dock['p_a'], end_dock['p_b']
+                d_aa = math.hypot(left_pts[-1][0] - pa_d[0], left_pts[-1][1] - pa_d[1]) + math.hypot(right_pts[-1][0] - pb_d[0], right_pts[-1][1] - pb_d[1])
+                d_ab = math.hypot(left_pts[-1][0] - pb_d[0], left_pts[-1][1] - pb_d[1]) + math.hypot(right_pts[-1][0] - pa_d[0], right_pts[-1][1] - pa_d[1])
+                t_l, t_r = (pa_d, pb_d) if d_aa <= d_ab else (pb_d, pa_d)
+                if math.hypot(left_pts[-1][0] - t_l[0], left_pts[-1][1] - t_l[1]) <= snap_dock_tol:
+                    left_pts[-1] = t_l
+                if math.hypot(right_pts[-1][0] - t_r[0], right_pts[-1][1] - t_r[1]) <= snap_dock_tol:
+                    right_pts[-1] = t_r
+
             left_ids = []
             right_ids = []
             center_xyz = []
+            center_zs = []
+            global_st = []
+            n_cpts = len(center_pts)
             for idx_pt, (cx_p, cy_p) in enumerate(center_pts):
-                cz = _sample_rule_z(c['z_rule'], c['fixed_z'], cx_p, cy_p)
+                if idx_pt == 0 and start_dock is not None:
+                    cz = float(start_dock['z'])
+                elif idx_pt == n_cpts - 1 and end_dock is not None:
+                    cz = float(end_dock['z'])
+                else:
+                    cz = _sample_rule_z(c['z_rule'], c['fixed_z'], cx_p, cy_p)
+                center_zs.append(float(cz))
+                global_st.append(float(ia + local_st[idx_pt]))
                 center_xyz.append((float(cx_p), float(cy_p), float(cz)))
-                left_ids.append(_add_vertex(left_pts[idx_pt][0], left_pts[idx_pt][1], cz, priority=True))
-                right_ids.append(_add_vertex(right_pts[idx_pt][0], right_pts[idx_pt][1], cz, priority=True))
+                lid_p = _add_vertex(left_pts[idx_pt][0], left_pts[idx_pt][1], cz, priority=True)
+                rid_p = _add_vertex(right_pts[idx_pt][0], right_pts[idx_pt][1], cz, priority=True)
+                left_ids.append(lid_p)
+                right_ids.append(rid_p)
+                if idx_pt == 0 and start_dock is not None:
+                    start_dock['vids'].extend([lid_p, rid_p])
+                if idx_pt == n_cpts - 1 and end_dock is not None:
+                    end_dock['vids'].extend([lid_p, rid_p])
+
+            c['emitted_intervals'].append({
+                's0': float(ia),
+                's1': float(ib),
+                'st': global_st,
+                'cz': center_zs,
+            })
 
             c_edge_lyr = f"CORRIDOR_{c['corridor_type'].upper()}_EDGE"
             c_ctr_lyr = f"CORRIDOR_{c['corridor_type'].upper()}_CENTER"
             _add_breakline(center_xyz, c_ctr_lyr, c['corridor_type'], 'centerline', closed=False)
 
-            cur_l_chain = []
-            cur_r_chain = []
+            cur_l_ids = []
+            cur_r_ids = []
             for i in range(len(center_pts) - 1):
                 l0, l1 = left_ids[i], left_ids[i + 1]
                 r0, r1 = right_ids[i], right_ids[i + 1]
@@ -3411,22 +3686,22 @@ def build_adaptive_curvature_mesh(
                 )
                 if l0 != l1 and not left_open:
                     constraints.append((l0, l1))
-                    if not cur_l_chain:
-                        cur_l_chain.append((vx[l0], vy[l0], vz[l0]))
-                    cur_l_chain.append((vx[l1], vy[l1], vz[l1]))
+                    if not cur_l_ids:
+                        cur_l_ids.append(l0)
+                    cur_l_ids.append(l1)
                 else:
-                    if len(cur_l_chain) >= 2:
-                        _add_breakline(cur_l_chain, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
-                    cur_l_chain = []
+                    if len(cur_l_ids) >= 2:
+                        _add_breakline_vids(cur_l_ids, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
+                    cur_l_ids = []
                 if r0 != r1 and not right_open:
                     constraints.append((r0, r1))
-                    if not cur_r_chain:
-                        cur_r_chain.append((vx[r0], vy[r0], vz[r0]))
-                    cur_r_chain.append((vx[r1], vy[r1], vz[r1]))
+                    if not cur_r_ids:
+                        cur_r_ids.append(r0)
+                    cur_r_ids.append(r1)
                 else:
-                    if len(cur_r_chain) >= 2:
-                        _add_breakline(cur_r_chain, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
-                    cur_r_chain = []
+                    if len(cur_r_ids) >= 2:
+                        _add_breakline_vids(cur_r_ids, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
+                    cur_r_ids = []
                 if l0 != r0:
                     constraints.append((l0, r0))
 
@@ -3439,56 +3714,300 @@ def build_adaptive_curvature_mesh(
                 corridor_quads.append((p_l0, p_r0, p_r1, p_l1, min(qxs), max(qxs), min(qys), max(qys)))
                 corridor_quad_zones.append(c['zone_code'])
 
-            if len(cur_l_chain) >= 2:
-                _add_breakline(cur_l_chain, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
-            if len(cur_r_chain) >= 2:
-                _add_breakline(cur_r_chain, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
+            if len(cur_l_ids) >= 2:
+                _add_breakline_vids(cur_l_ids, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
+            if len(cur_r_ids) >= 2:
+                _add_breakline_vids(cur_r_ids, c_edge_lyr, c['corridor_type'], 'outer_edge', closed=False)
             if left_ids and right_ids:
-                _add_breakline([(vx[left_ids[0]], vy[left_ids[0]], vz[left_ids[0]]), (vx[right_ids[0]], vy[right_ids[0]], vz[right_ids[0]])], c_edge_lyr, c['corridor_type'], 'cap', closed=False)
-                _add_breakline([(vx[left_ids[-1]], vy[left_ids[-1]], vz[left_ids[-1]]), (vx[right_ids[-1]], vy[right_ids[-1]], vz[right_ids[-1]])], c_edge_lyr, c['corridor_type'], 'cap', closed=False)
+                if start_dock is None:
+                    _add_breakline_vids([left_ids[0], right_ids[0]], c_edge_lyr, c['corridor_type'], 'cap', closed=False)
+                if end_dock is None:
+                    _add_breakline_vids([left_ids[-1], right_ids[-1]], c_edge_lyr, c['corridor_type'], 'cap', closed=False)
 
             if left_ids[-1] != right_ids[-1]:
                 constraints.append((left_ids[-1], right_ids[-1]))
 
-    # Helper: sample continuous elevation Z at a station along a kerb boundary chain
+    # Authoritative 3D elevation profile helpers (CL-driven Z propagation across all features)
+    def _interp_profile_z(st_arr, z_arr, s_val):
+        if not st_arr or not z_arr:
+            return median_dtm
+        sv = float(s_val)
+        if sv <= st_arr[0] + 1e-9:
+            return float(z_arr[0])
+        if sv >= st_arr[-1] - 1e-9:
+            return float(z_arr[-1])
+        for i in range(len(st_arr) - 1):
+            if sv <= st_arr[i + 1] + 1e-9:
+                seg_l = st_arr[i + 1] - st_arr[i]
+                f = max(0.0, min(1.0, (sv - st_arr[i]) / seg_l)) if seg_l > 1e-9 else 0.0
+                return float(z_arr[i] + (z_arr[i + 1] - z_arr[i]) * f)
+        return float(z_arr[-1])
+
+    def _eval_polyline_xyz_z_at_station(pts_xyz, s_val):
+        if not pts_xyz:
+            return median_dtm
+        if len(pts_xyz) == 1:
+            return float(pts_xyz[0][2])
+        st_2d = _polyline_vertex_stations([(p[0], p[1]) for p in pts_xyz])
+        zs = [float(p[2]) for p in pts_xyz]
+        return _interp_profile_z(st_2d, zs, float(s_val))
+
+    def _eval_corridor_cl_z(corr, s_val):
+        if corr is None:
+            return median_dtm
+        sv = max(0.0, min(float(corr['total_len']), float(s_val)))
+        for iv in (corr.get('emitted_intervals') or []):
+            if iv['s0'] - 0.05 <= sv <= iv['s1'] + 0.05:
+                return _interp_profile_z(iv['st'], iv['cz'], sv)
+        cx_c, cy_c, _, _ = polyline_point_and_tangent_at_station(corr['pts'], sv)
+        return _sample_rule_z(corr['z_rule'], corr['fixed_z'], cx_c, cy_c)
+
+    def _eval_corridor_cl_z_near_pt(corr, wx, wy):
+        if corr is None:
+            return median_dtm
+        pr = project_point_onto_polyline(corr['pts'], float(wx), float(wy))
+        return _eval_corridor_cl_z(corr, float(pr['station']))
+
+    def _emit_primary_link_feature(sol, corr_a, corr_b, j_ctype, j_zr, j_fz, zone_code, s_open, lhs_extra, rhs_extra, link_rec=None):
+        """
+        Emit a Tapered Connector or Corridor Bend as a PRIMARY Z-level driver:
+          - Establish authoritative CL Z along sol['center_pts'] (DTM/DSM sampled strictly along
+            CL and smoothly reconciled to corr_a / corr_b CL Z at both seams, or Hermite blend,
+            or fixed_z).
+          - Transfer center_z[k] outward to BOTH lhs_pts[k] and rhs_pts[k] (zero cross-slope twist).
+          - Insert exact opening seam vertices on lhs_pts / rhs_pts so adjacent junction/layby
+            sidewall breaklines join at identical 3D (x, y, z) vertices.
+        """
+        a_zr = corr_a['z_rule'] if corr_a is not None else 'dtm'
+        a_fz = corr_a['fixed_z'] if corr_a is not None else median_dtm
+        b_zr = corr_b['z_rule'] if corr_b is not None else a_zr
+        b_fz = corr_b['fixed_z'] if corr_b is not None else a_fz
+
+        pa_cx, pa_cy = sol['handle_a_pt']
+        pb_cx, pb_cy = sol['handle_b_pt']
+        z_a = _eval_corridor_cl_z_near_pt(corr_a, pa_cx, pa_cy) if corr_a is not None else _sample_rule_z(a_zr, a_fz, pa_cx, pa_cy)
+        z_b = _eval_corridor_cl_z_near_pt(corr_b, pb_cx, pb_cy) if corr_b is not None else _sample_rule_z(b_zr, b_fz, pb_cx, pb_cy)
+
+        c_pts = sol['center_pts']
+        l_pts = sol['lhs_pts']
+        r_pts = sol['rhs_pts']
+        u_p = sol['u_params']
+        n_c = len(c_pts)
+        st_c = _polyline_vertex_stations(c_pts)
+        tot_c = st_c[-1] if st_c else 0.0
+
+        # Compute authoritative Centreline Z profile
+        if j_zr == 'fixed_z':
+            center_z = [float(j_fz)] * n_c
+        elif j_zr in ('dtm', 'dsm'):
+            raw_cz = [_sample_rule_z(j_zr, j_fz, float(cp[0]), float(cp[1])) for cp in c_pts]
+            dz0 = (z_a - raw_cz[0]) if (corr_a is not None and raw_cz) else 0.0
+            dz1 = (z_b - raw_cz[-1]) if (corr_b is not None and raw_cz) else 0.0
+            center_z = []
+            for k in range(n_c):
+                uk = float(u_p[k]) if k < len(u_p) else (float(k) / float(max(1, n_c - 1)))
+                h = hermite_smooth(uk)
+                center_z.append(float(raw_cz[k] + dz0 * (1.0 - h) + dz1 * h))
+        else:
+            center_z = []
+            for k in range(n_c):
+                uk = float(u_p[k]) if k < len(u_p) else (float(k) / float(max(1, n_c - 1)))
+                center_z.append(float(z_a + (z_b - z_a) * hermite_smooth(uk)))
+
+        # Emit centreline vertices & constraints
+        c_ids = []
+        c_xyz = []
+        for k, (cpx, cpy) in enumerate(c_pts):
+            vid = _add_vertex(cpx, cpy, center_z[k], priority=True)
+            c_ids.append(vid)
+            c_xyz.append((vx[vid], vy[vid], vz[vid]))
+        for k in range(len(c_ids) - 1):
+            if c_ids[k] != c_ids[k + 1]:
+                constraints.append((c_ids[k], c_ids[k + 1]))
+
+        def _emit_link_side(side_pts, side_sgn, extra_s_list):
+            side_opens = [
+                (min(float(o_lo), float(o_hi)), max(float(o_lo), float(o_hi)))
+                for (o_lo, o_hi, o_sgn) in (s_open or [])
+                if (o_sgn >= 0.0 if side_sgn >= 0.0 else o_sgn < 0.0)
+            ]
+            pts_aug = []
+            for k, (px, py) in enumerate(side_pts):
+                sv_k = float(st_c[k]) if k < len(st_c) else 0.0
+                zk_k = float(center_z[k]) if k < len(center_z) else float(center_z[-1])
+                pts_aug.append((sv_k, float(px), float(py), zk_k, k))
+
+            ins_s = list(extra_s_list or [])
+            for (o_lo, o_hi) in side_opens:
+                ins_s.append(o_lo)
+                ins_s.append(o_hi)
+            for sv in ins_s:
+                sv_c = max(0.0, min(tot_c, float(sv)))
+                if any(abs(sv_c - r[0]) < 1e-3 for r in pts_aug):
+                    continue
+                for k in range(len(st_c) - 1):
+                    if st_c[k] <= sv_c <= st_c[k + 1] + 1e-9:
+                        seg_l = max(1e-9, st_c[k + 1] - st_c[k])
+                        t = max(0.0, min(1.0, (sv_c - st_c[k]) / seg_l))
+                        ix = side_pts[k][0] + (side_pts[k + 1][0] - side_pts[k][0]) * t
+                        iy = side_pts[k][1] + (side_pts[k + 1][1] - side_pts[k][1]) * t
+                        iz = center_z[k] + (center_z[k + 1] - center_z[k]) * t
+                        pts_aug.append((sv_c, float(ix), float(iy), float(iz), -1))
+                        break
+            pts_aug.sort(key=lambda r: r[0])
+
+            orig_ids = [None] * len(side_pts)
+            all_ids = []
+            all_xyz = []
+            all_s = []
+            for (sv, px, py, zk, orig_idx) in pts_aug:
+                vid = _add_vertex(px, py, zk, priority=True)
+                all_ids.append(vid)
+                all_xyz.append((vx[vid], vy[vid], vz[vid]))
+                all_s.append(sv)
+                if orig_idx >= 0:
+                    orig_ids[orig_idx] = vid
+
+            edge_id_chains = []
+            cur_ids = []
+            for k in range(len(all_ids) - 1):
+                is_open = False
+                if side_opens:
+                    sm = 0.5 * (all_s[k] + all_s[k + 1])
+                    is_open = any((o_lo + 1e-2 < sm < o_hi - 1e-2) for (o_lo, o_hi) in side_opens)
+                if all_ids[k] != all_ids[k + 1] and not is_open:
+                    constraints.append((all_ids[k], all_ids[k + 1]))
+                    if not cur_ids:
+                        cur_ids.append(all_ids[k])
+                    cur_ids.append(all_ids[k + 1])
+                else:
+                    if len(cur_ids) >= 2:
+                        edge_id_chains.append(cur_ids)
+                    cur_ids = []
+            if len(cur_ids) >= 2:
+                edge_id_chains.append(cur_ids)
+            return orig_ids, all_xyz, edge_id_chains
+
+        l_ids, l_xyz, l_id_chains = _emit_link_side(l_pts, 1.0, lhs_extra)
+        r_ids, r_xyz, r_id_chains = _emit_link_side(r_pts, -1.0, rhs_extra)
+
+        n_sync = min(len(l_ids), len(c_ids), len(r_ids))
+        for k in range(n_sync):
+            if l_ids[k] is not None and c_ids[k] is not None and l_ids[k] != c_ids[k]:
+                constraints.append((l_ids[k], c_ids[k]))
+            if c_ids[k] is not None and r_ids[k] is not None and c_ids[k] != r_ids[k]:
+                constraints.append((c_ids[k], r_ids[k]))
+
+        j_edge_lyr = f'JUNCTION_{j_ctype.upper()}_EDGE'
+        j_ctr_lyr = f'JUNCTION_{j_ctype.upper()}_CENTER'
+        for ch_ids in l_id_chains:
+            _add_breakline_vids(ch_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+        for ch_ids in r_id_chains:
+            _add_breakline_vids(ch_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+        _add_breakline_vids(c_ids, j_ctr_lyr, j_ctype, 'centerline', closed=False)
+        if l_ids and c_ids and r_ids:
+            _add_breakline_vids([l_ids[0], c_ids[0], r_ids[0]], j_edge_lyr, j_ctype, 'cap', closed=False)
+            _add_breakline_vids([l_ids[-1], c_ids[-1], r_ids[-1]], j_edge_lyr, j_ctype, 'cap', closed=False)
+
+        if link_rec is not None:
+            link_rec['emitted_st_c'] = st_c
+            link_rec['emitted_cz'] = center_z
+            link_rec['emitted_lhs_xyz'] = l_xyz
+            link_rec['emitted_rhs_xyz'] = r_xyz
+            link_rec['emitted_center_xyz'] = c_xyz
+
+        ring_p = sol['polygon_ring']
+        if len(ring_p) >= 4:
+            ext_p = list(ring_p[:-1])
+            pxs = [p[0] for p in ext_p]
+            pys = [p[1] for p in ext_p]
+            apron_records.append({
+                'exterior': ext_p,
+                'holes': [],
+                'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
+                'zone': zone_code,
+            })
+
+    # 1H-b. Emit v4.3.8/v4.6 Tapered Connectors FIRST (PRIMARY Z-Level Drivers before Junctions & Laybys!)
+    for ptc in pending_v4_taper_connectors:
+        tc = ptc['tc']
+        _emit_primary_link_feature(
+            sol=ptc['sol'],
+            corr_a=ptc['corr_a'],
+            corr_b=ptc['corr_b'],
+            j_ctype=tc['corridor_type'],
+            j_zr=tc['z_rule'],
+            j_fz=tc['fixed_z'],
+            zone_code=tc['zone_code'],
+            s_open=ptc.get('side_openings') or [],
+            lhs_extra=ptc.get('lhs_extra_s') or [],
+            rhs_extra=ptc.get('rhs_extra_s') or [],
+            link_rec=mesh_link_by_id.get(tc['link_id']),
+        )
+
+    # 1H-c. Emit v4.4/v4.6 Filleted Corridor Bends SECOND (PRIMARY Z-Level Drivers before Junctions & Laybys!)
+    for pcb in pending_v4_corridor_bends:
+        cb = pcb['cb']
+        _emit_primary_link_feature(
+            sol=pcb['sol'],
+            corr_a=pcb['corr_a'],
+            corr_b=pcb['corr_b'],
+            j_ctype=cb['corridor_type'],
+            j_zr=cb['z_rule'],
+            j_fz=cb['fixed_z'],
+            zone_code=cb['zone_code'],
+            s_open=pcb.get('side_openings') or [],
+            lhs_extra=pcb.get('lhs_extra_s') or [],
+            rhs_extra=pcb.get('rhs_extra_s') or [],
+            link_rec=mesh_link_by_id.get(cb['link_id']),
+        )
+
+    # Authoritative continuous Z evaluator along ANY kerb boundary chain:
+    # Reads exact emitted 3D edge elevation of the underlying Corridor/Bend/Taper (CL-driven!),
+    # Parent Junction fillet edge, or Parent Layby outer edge.
     def _sample_kerb_member_z(kerb_chain_obj, s_k, fallback_zr, fallback_fz):
-        ex_k, ey_k, _etx_k, _ety_k, cx_k, cy_k, _w_k = _kerb_edge_at_station(kerb_chain_obj, float(s_k))
+        _ex_k, _ey_k, cx_k, cy_k, _etx_k, _ety_k, _w_k = _kerb_edge_at_station(kerb_chain_obj, float(s_k))
         for m in (kerb_chain_obj.get('members') or []):
             if float(m['s_start']) - 1e-3 <= float(s_k) <= float(m['s_end']) + 1e-3:
                 pk = m.get('piece_kind', 'corridor')
+                loc_s = _map_kerb_member_station(m, float(s_k))
                 if pk == 'corridor':
                     mc = corridor_by_id.get(m['id'])
                     if mc is not None:
-                        return _sample_rule_z(mc['z_rule'], mc['fixed_z'], cx_k, cy_k)
+                        return _eval_corridor_cl_z(mc, loc_s)
                 elif pk in ('bend', 'taper'):
                     ml = mesh_link_by_id.get(m['id'])
                     if ml is not None:
+                        if ml.get('emitted_st_c') and ml.get('emitted_cz'):
+                            return _interp_profile_z(ml['emitted_st_c'], ml['emitted_cz'], loc_s)
                         mzr = ml.get('z_rule', 'dtm')
                         mfz = ml.get('fixed_z', median_dtm)
-                        if mzr in ('fixed_z', 'dtm', 'dsm'):
-                            return _sample_rule_z(mzr, mfz, cx_k, cy_k)
-                        return _sample_rule_z('dtm', median_dtm, cx_k, cy_k)
-                elif pk in ('junction_lhs', 'junction_rhs'):
+                        return _sample_rule_z(mzr if mzr in ('fixed_z', 'dtm', 'dsm') else 'dtm', mfz, cx_k, cy_k)
+                elif pk == 'junction_lhs':
                     pj = solved_pair_junc_by_id.get(m['id']) or solved_pair_junc_by_fid.get(m.get('fid'))
                     if pj is not None:
-                        pzr = pj.get('z_rule', 'dtm')
-                        pfz = pj.get('fixed_z', median_dtm)
-                        if pzr == 'fixed_z':
-                            return pfz
-                        return _sample_rule_z(pzr if pzr in ('dtm', 'dsm') else 'dtm', pfz, ex_k, ey_k)
+                        if pj.get('emitted_lhs_xyz'):
+                            return _eval_polyline_xyz_z_at_station(pj['emitted_lhs_xyz'], loc_s)
+                        if pj.get('z_rule') == 'fixed_z':
+                            return float(pj.get('fixed_z', median_dtm))
+                elif pk == 'junction_rhs':
+                    pj = solved_pair_junc_by_id.get(m['id']) or solved_pair_junc_by_fid.get(m.get('fid'))
+                    if pj is not None:
+                        if pj.get('emitted_rhs_xyz'):
+                            return _eval_polyline_xyz_z_at_station(pj['emitted_rhs_xyz'], loc_s)
+                        if pj.get('z_rule') == 'fixed_z':
+                            return float(pj.get('fixed_z', median_dtm))
                 elif pk == 'layby':
                     lbr = solved_layby_by_id.get(m['id']) or solved_layby_by_fid.get(m.get('fid'))
                     if lbr is not None:
-                        lzr = lbr['lb'].get('z_rule', 'dtm')
-                        lfz = lbr['lb'].get('fixed_z', median_dtm)
-                        if lzr == 'fixed_z':
-                            return lfz
-                        return _sample_rule_z(lzr if lzr in ('dtm', 'dsm') else 'dtm', lfz, cx_k, cy_k)
+                        if lbr.get('emitted_outer_xyz'):
+                            return _eval_polyline_xyz_z_at_station(lbr['emitted_outer_xyz'], loc_s)
+                        if lbr['lb'].get('z_rule') == 'fixed_z':
+                            return float(lbr['lb'].get('fixed_z', median_dtm))
                 break
-        return _sample_rule_z(fallback_zr, fallback_fz, cx_k, cy_k)
+        return _sample_rule_z(fallback_zr if fallback_zr in ('fixed_z', 'dtm', 'dsm') else 'dtm', fallback_fz, cx_k, cy_k)
 
-    # 1H. Emit v4.0/v4.6 Alignment-Driven Pair Corridor Junctions (opening-aware outer edges & continuous Z)
-    for pv in pending_v4_pair_junctions:
+    def _emit_pair_junction_entry(pv):
         vj = pv['vj']
         sol = pv['sol']
         host_c = pv['host_c']
@@ -3517,10 +4036,32 @@ def build_adaptive_curvature_mesh(
             hl_cx, hl_cy, _, _ = polyline_point_and_tangent_at_station(h_pts, sol['host_s_left'])
             hc_cx, hc_cy, _, _ = polyline_point_and_tangent_at_station(h_pts, sol['landing_station'])
             hr_cx, hr_cy, _, _ = polyline_point_and_tangent_at_station(h_pts, sol['host_s_right'])
-            z_h_l = _sample_rule_z(h_zr, h_fz, hl_cx, hl_cy)
-            z_h_c = _sample_rule_z(h_zr, h_fz, hc_cx, hc_cy)
-            z_h_r = _sample_rule_z(h_zr, h_fz, hr_cx, hr_cy)
-        z_b = _sample_rule_z(b_zr, b_fz, b_cx, b_cy)
+            if host_c is not None and 'emitted_intervals' in host_c:
+                z_h_l = _eval_corridor_cl_z_near_pt(host_c, hl_cx, hl_cy)
+                z_h_c = _eval_corridor_cl_z_near_pt(host_c, hc_cx, hc_cy)
+                z_h_r = _eval_corridor_cl_z_near_pt(host_c, hr_cx, hr_cy)
+            else:
+                z_h_l = _sample_rule_z(h_zr, h_fz, hl_cx, hl_cy)
+                z_h_c = _sample_rule_z(h_zr, h_fz, hc_cx, hc_cy)
+                z_h_r = _sample_rule_z(h_zr, h_fz, hr_cx, hr_cy)
+        z_b = _eval_corridor_cl_z_near_pt(branch_c, b_cx, b_cy) if branch_c is not None else _sample_rule_z(b_zr, b_fz, b_cx, b_cy)
+
+        u_p = sol['u_params']
+        c_pts_2d = sol['center_pts']
+        # When z_rule is dtm/dsm, sample strictly along junction CENTRELINE and reconcile smoothly
+        # so u=0 marries flush to target landing edge Z (z0) and u=1 marries flush to branch CL Z (z1).
+        cl_raw_z = None
+        if j_zr in ('dtm', 'dsm') and c_pts_2d:
+            cl_raw_z = [_sample_rule_z(j_zr, j_fz, float(cp[0]), float(cp[1])) for cp in c_pts_2d]
+
+        def _eval_junc_z(uk, z0, z1):
+            if j_zr == 'fixed_z':
+                return float(j_fz)
+            h = hermite_smooth(uk)
+            if j_zr in ('dtm', 'dsm') and cl_raw_z:
+                z_cl_u = _interp_profile_z(u_p, cl_raw_z, uk)
+                return float(z_cl_u + (z0 - cl_raw_z[0]) * (1.0 - h) + (z1 - cl_raw_z[-1]) * h)
+            return float(z0 + (z1 - z0) * h)
 
         def _emit_openable_j_chain(pts_2d, u_list, z0, z1, openings=None, extra_s=None):
             openings = openings or []
@@ -3556,12 +4097,7 @@ def build_adaptive_curvature_mesh(
             all_xyz = []
             all_s = []
             for (sv, px, py, uk, orig_idx) in pts_aug:
-                if j_zr == 'fixed_z':
-                    zk = j_fz
-                elif j_zr in ('dtm', 'dsm'):
-                    zk = _sample_rule_z(j_zr, j_fz, px, py)
-                else:
-                    zk = z0 + (z1 - z0) * hermite_smooth(uk)
+                zk = _eval_junc_z(uk, z0, z1)
                 vid = _add_vertex(px, py, zk, priority=True)
                 all_ids.append(vid)
                 all_xyz.append((vx[vid], vy[vid], vz[vid]))
@@ -3569,8 +4105,8 @@ def build_adaptive_curvature_mesh(
                 if orig_idx >= 0:
                     orig_ids[orig_idx] = vid
 
-            edge_chains = []
-            cur_ch = []
+            edge_id_chains = []
+            cur_ids = []
             for k in range(len(all_ids) - 1):
                 is_open = False
                 if openings:
@@ -3578,21 +4114,20 @@ def build_adaptive_curvature_mesh(
                     is_open = any((o_lo + 1e-2 < sm < o_hi - 1e-2) for (o_lo, o_hi) in openings)
                 if all_ids[k] != all_ids[k + 1] and not is_open:
                     constraints.append((all_ids[k], all_ids[k + 1]))
-                    if not cur_ch:
-                        cur_ch.append(all_xyz[k])
-                    cur_ch.append(all_xyz[k + 1])
+                    if not cur_ids:
+                        cur_ids.append(all_ids[k])
+                    cur_ids.append(all_ids[k + 1])
                 else:
-                    if len(cur_ch) >= 2:
-                        edge_chains.append(cur_ch)
-                    cur_ch = []
-            if len(cur_ch) >= 2:
-                edge_chains.append(cur_ch)
-            return orig_ids, all_xyz, edge_chains
+                    if len(cur_ids) >= 2:
+                        edge_id_chains.append(cur_ids)
+                    cur_ids = []
+            if len(cur_ids) >= 2:
+                edge_id_chains.append(cur_ids)
+            return orig_ids, all_ids, all_xyz, edge_id_chains
 
-        u_p = sol['u_params']
-        l_ids, l_xyz, l_chains = _emit_openable_j_chain(sol['lhs_pts'], u_p, z_h_l, z_b, openings=lhs_open, extra_s=lhs_extra)
-        c_ids, c_xyz, _ = _emit_openable_j_chain(sol['center_pts'], u_p, z_h_c, z_b, openings=[], extra_s=[])
-        r_ids, r_xyz, r_chains = _emit_openable_j_chain(sol['rhs_pts'], u_p, z_h_r, z_b, openings=rhs_open, extra_s=rhs_extra)
+        l_ids, _l_all, l_xyz, l_id_chains = _emit_openable_j_chain(sol['lhs_pts'], u_p, z_h_l, z_b, openings=lhs_open, extra_s=lhs_extra)
+        c_ids, c_all, c_xyz, _ = _emit_openable_j_chain(sol['center_pts'], u_p, z_h_c, z_b, openings=[], extra_s=[])
+        r_ids, _r_all, r_xyz, r_id_chains = _emit_openable_j_chain(sol['rhs_pts'], u_p, z_h_r, z_b, openings=rhs_open, extra_s=rhs_extra)
 
         n_sync = min(len(l_ids), len(c_ids), len(r_ids))
         for k in range(n_sync):
@@ -3603,13 +4138,19 @@ def build_adaptive_curvature_mesh(
 
         j_edge_lyr = f'JUNCTION_{j_ctype.upper()}_EDGE'
         j_ctr_lyr = f'JUNCTION_{j_ctype.upper()}_CENTER'
-        for ch in l_chains:
-            _add_breakline(ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        for ch in r_chains:
-            _add_breakline(ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        _add_breakline(c_xyz, j_ctr_lyr, j_ctype, 'centerline', closed=False)
-        if l_xyz and c_xyz and r_xyz:
-            _add_breakline([l_xyz[-1], c_xyz[-1], r_xyz[-1]], j_edge_lyr, j_ctype, 'cap', closed=False)
+        for ch_ids in l_id_chains:
+            _add_breakline_vids(ch_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+        for ch_ids in r_id_chains:
+            _add_breakline_vids(ch_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+        _add_breakline_vids(c_all, j_ctr_lyr, j_ctype, 'centerline', closed=False)
+        if l_ids and c_ids and r_ids:
+            _add_breakline_vids([l_ids[-1], c_ids[-1], r_ids[-1]], j_edge_lyr, j_ctype, 'cap', closed=False)
+
+        pj_rec = solved_pair_junc_by_fid.get(vj['fid'])
+        if pj_rec is not None:
+            pj_rec['emitted_lhs_xyz'] = l_xyz
+            pj_rec['emitted_rhs_xyz'] = r_xyz
+            pj_rec['emitted_center_xyz'] = c_xyz
 
         ring_p = sol['polygon_ring']
         if len(ring_p) >= 4:
@@ -3623,198 +4164,7 @@ def build_adaptive_curvature_mesh(
                 'zone': vj['zone_code'],
             })
 
-    # 1H-b. Emit v4.3.8/v4.5 Tapered Connectors (honouring junction/layby side_openings)
-    for ptc in pending_v4_taper_connectors:
-        tc = ptc['tc']
-        sol = ptc['sol']
-        corr_a = ptc['corr_a']
-        corr_b = ptc['corr_b']
-        s_open = ptc.get('side_openings') or []
-        j_ctype = tc['corridor_type']
-        j_zr = tc['z_rule']
-        j_fz = tc['fixed_z']
-
-        a_zr = corr_a['z_rule'] if corr_a is not None else 'dtm'
-        a_fz = corr_a['fixed_z'] if corr_a is not None else median_dtm
-        b_zr = corr_b['z_rule'] if corr_b is not None else a_zr
-        b_fz = corr_b['fixed_z'] if corr_b is not None else a_fz
-
-        pa_cx, pa_cy = sol['handle_a_pt']
-        pb_cx, pb_cy = sol['handle_b_pt']
-        z_a = _sample_rule_z(a_zr, a_fz, pa_cx, pa_cy)
-        z_b = _sample_rule_z(b_zr, b_fz, pb_cx, pb_cy)
-
-        st_c = _polyline_vertex_stations(sol['center_pts'])
-
-        def _emit_tc_chain(pts_2d, u_list, side_sgn_filter=None):
-            ids = []
-            xyz = []
-            for k, (px, py) in enumerate(pts_2d):
-                uk = float(u_list[k]) if k < len(u_list) else (float(k) / float(max(1, len(pts_2d) - 1)))
-                if j_zr == 'fixed_z':
-                    zk = j_fz
-                elif j_zr in ('dtm', 'dsm'):
-                    zk = _sample_rule_z(j_zr, j_fz, px, py)
-                else:
-                    zk = z_a + (z_b - z_a) * hermite_smooth(uk)
-                vid = _add_vertex(px, py, zk, priority=True)
-                ids.append(vid)
-                xyz.append((vx[vid], vy[vid], vz[vid]))
-            edge_chains = []
-            cur_ch = []
-            for k in range(len(ids) - 1):
-                is_open = False
-                if side_sgn_filter is not None and s_open and k + 1 < len(st_c):
-                    sm = 0.5 * (st_c[k] + st_c[k + 1])
-                    is_open = any(
-                        ((o_sgn > 0.0 if side_sgn_filter > 0.0 else o_sgn < 0.0) and o_lo + 1e-2 < sm < o_hi - 1e-2)
-                        for (o_lo, o_hi, o_sgn) in s_open
-                    )
-                if ids[k] != ids[k + 1] and not is_open:
-                    constraints.append((ids[k], ids[k + 1]))
-                    if not cur_ch:
-                        cur_ch.append(xyz[k])
-                    cur_ch.append(xyz[k + 1])
-                else:
-                    if len(cur_ch) >= 2:
-                        edge_chains.append(cur_ch)
-                    cur_ch = []
-            if len(cur_ch) >= 2:
-                edge_chains.append(cur_ch)
-            return ids, xyz, edge_chains
-
-        u_p = sol['u_params']
-        l_ids, l_xyz, l_chains = _emit_tc_chain(sol['lhs_pts'], u_p, side_sgn_filter=1.0)
-        c_ids, c_xyz, _ = _emit_tc_chain(sol['center_pts'], u_p, side_sgn_filter=None)
-        r_ids, r_xyz, r_chains = _emit_tc_chain(sol['rhs_pts'], u_p, side_sgn_filter=-1.0)
-
-        n_sync = min(len(l_ids), len(c_ids), len(r_ids))
-        for k in range(n_sync):
-            if l_ids[k] != c_ids[k]:
-                constraints.append((l_ids[k], c_ids[k]))
-            if c_ids[k] != r_ids[k]:
-                constraints.append((c_ids[k], r_ids[k]))
-
-        j_edge_lyr = f'JUNCTION_{j_ctype.upper()}_EDGE'
-        j_ctr_lyr = f'JUNCTION_{j_ctype.upper()}_CENTER'
-        for ch in l_chains:
-            _add_breakline(ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        for ch in r_chains:
-            _add_breakline(ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        _add_breakline(c_xyz, j_ctr_lyr, j_ctype, 'centerline', closed=False)
-        if l_xyz and c_xyz and r_xyz:
-            _add_breakline([l_xyz[0], c_xyz[0], r_xyz[0]], j_edge_lyr, j_ctype, 'cap', closed=False)
-            _add_breakline([l_xyz[-1], c_xyz[-1], r_xyz[-1]], j_edge_lyr, j_ctype, 'cap', closed=False)
-
-        ring_p = sol['polygon_ring']
-        if len(ring_p) >= 4:
-            ext_p = list(ring_p[:-1])
-            pxs = [p[0] for p in ext_p]
-            pys = [p[1] for p in ext_p]
-            apron_records.append({
-                'exterior': ext_p,
-                'holes': [],
-                'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
-                'zone': tc['zone_code'],
-            })
-
-    # 1H-c. Emit v4.4/v4.5 Filleted Corridor Bends (honouring junction/layby side_openings)
-    for pcb in pending_v4_corridor_bends:
-        cb = pcb['cb']
-        sol = pcb['sol']
-        corr_a = pcb['corr_a']
-        corr_b = pcb['corr_b']
-        s_open = pcb.get('side_openings') or []
-        j_ctype = cb['corridor_type']
-        j_zr = cb['z_rule']
-        j_fz = cb['fixed_z']
-
-        a_zr = corr_a['z_rule'] if corr_a is not None else 'dtm'
-        a_fz = corr_a['fixed_z'] if corr_a is not None else median_dtm
-        b_zr = corr_b['z_rule'] if corr_b is not None else a_zr
-        b_fz = corr_b['fixed_z'] if corr_b is not None else a_fz
-
-        pa_cx, pa_cy = sol['handle_a_pt']
-        pb_cx, pb_cy = sol['handle_b_pt']
-        z_a = _sample_rule_z(a_zr, a_fz, pa_cx, pa_cy)
-        z_b = _sample_rule_z(b_zr, b_fz, pb_cx, pb_cy)
-
-        st_c = _polyline_vertex_stations(sol['center_pts'])
-
-        def _emit_cb_chain(pts_2d, u_list, side_sgn_filter=None):
-            ids = []
-            xyz = []
-            for k, (px, py) in enumerate(pts_2d):
-                uk = float(u_list[k]) if k < len(u_list) else (float(k) / float(max(1, len(pts_2d) - 1)))
-                if j_zr == 'fixed_z':
-                    zk = j_fz
-                elif j_zr in ('dtm', 'dsm'):
-                    zk = _sample_rule_z(j_zr, j_fz, px, py)
-                else:
-                    zk = z_a + (z_b - z_a) * hermite_smooth(uk)
-                vid = _add_vertex(px, py, zk, priority=True)
-                ids.append(vid)
-                xyz.append((vx[vid], vy[vid], vz[vid]))
-            edge_chains = []
-            cur_ch = []
-            for k in range(len(ids) - 1):
-                is_open = False
-                if side_sgn_filter is not None and s_open and k + 1 < len(st_c):
-                    sm = 0.5 * (st_c[k] + st_c[k + 1])
-                    is_open = any(
-                        ((o_sgn > 0.0 if side_sgn_filter > 0.0 else o_sgn < 0.0) and o_lo + 1e-2 < sm < o_hi - 1e-2)
-                        for (o_lo, o_hi, o_sgn) in s_open
-                    )
-                if ids[k] != ids[k + 1] and not is_open:
-                    constraints.append((ids[k], ids[k + 1]))
-                    if not cur_ch:
-                        cur_ch.append(xyz[k])
-                    cur_ch.append(xyz[k + 1])
-                else:
-                    if len(cur_ch) >= 2:
-                        edge_chains.append(cur_ch)
-                    cur_ch = []
-            if len(cur_ch) >= 2:
-                edge_chains.append(cur_ch)
-            return ids, xyz, edge_chains
-
-        u_p = sol['u_params']
-        l_ids, l_xyz, l_chains = _emit_cb_chain(sol['lhs_pts'], u_p, side_sgn_filter=1.0)
-        c_ids, c_xyz, _ = _emit_cb_chain(sol['center_pts'], u_p, side_sgn_filter=None)
-        r_ids, r_xyz, r_chains = _emit_cb_chain(sol['rhs_pts'], u_p, side_sgn_filter=-1.0)
-
-        n_sync = min(len(l_ids), len(c_ids), len(r_ids))
-        for k in range(n_sync):
-            if l_ids[k] != c_ids[k]:
-                constraints.append((l_ids[k], c_ids[k]))
-            if c_ids[k] != r_ids[k]:
-                constraints.append((c_ids[k], r_ids[k]))
-
-        j_edge_lyr = f'JUNCTION_{j_ctype.upper()}_EDGE'
-        j_ctr_lyr = f'JUNCTION_{j_ctype.upper()}_CENTER'
-        for ch in l_chains:
-            _add_breakline(ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        for ch in r_chains:
-            _add_breakline(ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        _add_breakline(c_xyz, j_ctr_lyr, j_ctype, 'centerline', closed=False)
-        if l_xyz and c_xyz and r_xyz:
-            _add_breakline([l_xyz[0], c_xyz[0], r_xyz[0]], j_edge_lyr, j_ctype, 'cap', closed=False)
-            _add_breakline([l_xyz[-1], c_xyz[-1], r_xyz[-1]], j_edge_lyr, j_ctype, 'cap', closed=False)
-
-        ring_p = sol['polygon_ring']
-        if len(ring_p) >= 4:
-            ext_p = list(ring_p[:-1])
-            pxs = [p[0] for p in ext_p]
-            pys = [p[1] for p in ext_p]
-            apron_records.append({
-                'exterior': ext_p,
-                'holes': [],
-                'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
-                'zone': cb['zone_code'],
-            })
-
-    # 1H-d. Emit v4.5/v4.6 Multi-Element / Junction-Wrapped / Opening-Aware Composite Laybys
-    for pcl in pending_composite_laybys:
+    def _emit_composite_layby_entry(pcl):
         lb = pcl['lb']
         sol = pcl['sol']
         p_seed = pcl.get('parent_seed')
@@ -3832,23 +4182,33 @@ def build_adaptive_curvature_mesh(
         samp_s = sol.get('sample_stations') or []
         n_lb = min(len(in_pts), len(out_pts), len(ctr_pts))
         if n_lb < 2:
-            continue
+            return
         in_ids = []
         out_ids = []
         for k in range(n_lb):
             cx_k, cy_k = ctr_pts[k]
+            # Laybys ALWAYS adopt their parent corridor/bend/taper/junction kerb edge Z
+            # (derived from primary CL drivers), unless explicitly pinned to fixed_z.
             if j_zr == 'fixed_z':
                 zk = j_fz
-            elif j_zr in ('dtm', 'dsm'):
-                zk = _sample_rule_z(j_zr, j_fz, cx_k, cy_k)
             elif k_chain_lb is not None and k < len(samp_s):
                 zk = _sample_kerb_member_z(k_chain_lb, samp_s[k], p_zr, p_fz)
+            elif p_seed is not None and 'emitted_intervals' in p_seed:
+                zk = _eval_corridor_cl_z_near_pt(p_seed, cx_k, cy_k)
             else:
                 zk = _sample_rule_z(p_zr, p_fz, cx_k, cy_k)
             iid = _add_vertex(in_pts[k][0], in_pts[k][1], zk, priority=True)
             oid = _add_vertex(out_pts[k][0], out_pts[k][1], zk, priority=True)
             in_ids.append(iid)
             out_ids.append(oid)
+            if k == 0 and pcl.get('docked_start_docks'):
+                for d_rec in pcl['docked_start_docks']:
+                    for d_vid in d_rec.get('vids') or []:
+                        vz[d_vid] = float(zk)
+            if k == n_lb - 1 and pcl.get('docked_end_docks'):
+                for d_rec in pcl['docked_end_docks']:
+                    for d_vid in d_rec.get('vids') or []:
+                        vz[d_vid] = float(zk)
 
         # Cross-rungs connecting inner kerb edge to outer layby edge (watertight TIN)
         for k in range(n_lb):
@@ -3896,7 +4256,7 @@ def build_adaptive_curvature_mesh(
         aug_b.sort(key=lambda r: r[0])
 
         j_edge_lyr = f'JUNCTION_{j_ctype.upper()}_EDGE'
-        cur_ch = []
+        cur_ids = []
         for k in range(len(aug_b) - 1):
             is_open = False
             if outer_open:
@@ -3906,15 +4266,19 @@ def build_adaptive_curvature_mesh(
             v1 = aug_b[k + 1][4]
             if v0 != v1 and not is_open:
                 constraints.append((v0, v1))
-                if not cur_ch:
-                    cur_ch.append((vx[v0], vy[v0], vz[v0]))
-                cur_ch.append((vx[v1], vy[v1], vz[v1]))
+                if not cur_ids:
+                    cur_ids.append(v0)
+                cur_ids.append(v1)
             else:
-                if len(cur_ch) >= 2:
-                    _add_breakline(cur_ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-                cur_ch = []
-        if len(cur_ch) >= 2:
-            _add_breakline(cur_ch, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+                if len(cur_ids) >= 2:
+                    _add_breakline_vids(cur_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+                cur_ids = []
+        if len(cur_ids) >= 2:
+            _add_breakline_vids(cur_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+
+        lbr = pcl.get('lbr') or solved_layby_by_fid.get(lb['fid'])
+        if lbr is not None:
+            lbr['emitted_outer_xyz'] = [(vx[r[4]], vy[r[4]], vz[r[4]]) for r in aug_b]
 
         ring_p = sol.get('polygon_ring') or []
         if len(ring_p) >= 4:
@@ -3927,6 +4291,28 @@ def build_adaptive_curvature_mesh(
                 'bbox': (min(pxs), max(pxs), min(pys), max(pys)),
                 'zone': lb.get('zone_code', 1),
             })
+
+    # 1H / 1H-d. Emit Pair Junctions & Composite Laybys in EXACT TOPOLOGICAL DEPENDENCY ORDER
+    # so every junction landing on a layby/junction and every layby wrapping around a junction
+    # reads the exact already-emitted 3D edge elevation of its parent feature!
+    pv_by_fid = {int(pv['vj']['fid']): pv for pv in pending_v4_pair_junctions}
+    pcl_by_fid = {int(pcl['lb']['fid']): pcl for pcl in pending_composite_laybys}
+    emitted_pv_fids = set()
+    emitted_pcl_fids = set()
+    for item in ordered_conn_items:
+        it_fid = int(item.get('fid', -1))
+        if item['item_kind'] == 'junction' and it_fid in pv_by_fid and it_fid not in emitted_pv_fids:
+            emitted_pv_fids.add(it_fid)
+            _emit_pair_junction_entry(pv_by_fid[it_fid])
+        elif item['item_kind'] == 'layby' and it_fid in pcl_by_fid and it_fid not in emitted_pcl_fids:
+            emitted_pcl_fids.add(it_fid)
+            _emit_composite_layby_entry(pcl_by_fid[it_fid])
+    for pv in pending_v4_pair_junctions:
+        if int(pv['vj']['fid']) not in emitted_pv_fids:
+            _emit_pair_junction_entry(pv)
+    for pcl in pending_composite_laybys:
+        if int(pcl['lb']['fid']) not in emitted_pcl_fids:
+            _emit_composite_layby_entry(pcl)
 
     for pa in pending_aprons:
         js = pa['js']
@@ -3949,9 +4335,9 @@ def build_adaptive_curvature_mesh(
         m_pos_cy = jy + js['main_ty'] * apron['main_s_offset_pos']
         b_clip_cx, b_clip_cy = apron['cap_center']
 
-        z_m_neg = _sample_rule_z(m_zr, m_fz, m_neg_cx, m_neg_cy)
-        z_m_pos = _sample_rule_z(m_zr, m_fz, m_pos_cx, m_pos_cy)
-        z_b_end = _sample_rule_z(b_zr, b_fz, b_clip_cx, b_clip_cy)
+        z_m_neg = _eval_corridor_cl_z_near_pt(main_c, m_neg_cx, m_neg_cy) if main_c is not None else _sample_rule_z(m_zr, m_fz, m_neg_cx, m_neg_cy)
+        z_m_pos = _eval_corridor_cl_z_near_pt(main_c, m_pos_cx, m_pos_cy) if main_c is not None else _sample_rule_z(m_zr, m_fz, m_pos_cx, m_pos_cy)
+        z_b_end = _eval_corridor_cl_z_near_pt(branch_c, b_clip_cx, b_clip_cy) if branch_c is not None else _sample_rule_z(b_zr, b_fz, b_clip_cx, b_clip_cy)
 
         def _emit_arc(arc_pts, z0, z1):
             ids = []
@@ -3959,8 +4345,6 @@ def build_adaptive_curvature_mesh(
             for k, (px, py) in enumerate(arc_pts):
                 if j_zr == 'fixed_z':
                     zk = j_fz
-                elif j_zr in ('dtm', 'dsm'):
-                    zk = _sample_rule_z(j_zr, j_fz, px, py)
                 else:
                     zk = z0 + (z1 - z0) * hermite_smooth(float(k) / float(m))
                 ids.append(_add_vertex(px, py, zk, priority=True))
@@ -3975,10 +4359,10 @@ def build_adaptive_curvature_mesh(
             constraints.append((neg_ids[-1], pos_ids[-1]))
 
         j_edge_lyr = f'JUNCTION_{j_ctype.upper()}_EDGE'
-        _add_breakline([(vx[i], vy[i], vz[i]) for i in neg_ids], j_edge_lyr, j_ctype, 'outer_edge', closed=False)
-        _add_breakline([(vx[i], vy[i], vz[i]) for i in pos_ids], j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+        _add_breakline_vids(neg_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
+        _add_breakline_vids(pos_ids, j_edge_lyr, j_ctype, 'outer_edge', closed=False)
         if neg_ids and pos_ids:
-            _add_breakline([(vx[neg_ids[-1]], vy[neg_ids[-1]], vz[neg_ids[-1]]), (vx[pos_ids[-1]], vy[pos_ids[-1]], vz[pos_ids[-1]])], j_edge_lyr, j_ctype, 'cap', closed=False)
+            _add_breakline_vids([neg_ids[-1], pos_ids[-1]], j_edge_lyr, j_ctype, 'cap', closed=False)
 
         ring_p = apron['polygon_ring']
         if len(ring_p) >= 4:
@@ -4088,6 +4472,19 @@ def build_adaptive_curvature_mesh(
     feedback.setProgress(52)
 
     if breaklines_only:
+        if float(join_weld_tolerance_m) > 0.0 and len(vx) > 3:
+            w_vx, w_vy, w_vz, _w_con, _w_cnt, w_remap = weld_mesh_vertices_and_constraints(
+                vx,
+                vy,
+                vz,
+                constraints,
+                vert_priority,
+                weld_tol_m=float(join_weld_tolerance_m),
+                return_remap=True,
+            )
+            _finalize_breaklines_after_weld(w_remap, w_vx, w_vy, w_vz)
+        else:
+            _finalize_breaklines_after_weld(None, vx, vy, vz)
         feedback.pushInfo(f'Extracted {len(breaklines):,} 3D breakline polyline(s) in {target_crs.authid()}')
         feedback.setProgress(90)
         return {
@@ -4212,21 +4609,25 @@ def build_adaptive_curvature_mesh(
     )
     feedback.setProgress(66)
 
-    # 3B. Pre-CDT Spatial Seam Vertex Welding & Constrained Edge Cleanup
+    # 3B. Pre-CDT Spatial Seam Vertex Welding & Constrained Edge Cleanup (synced with 3D Breaklines)
     if float(join_weld_tolerance_m) > 0.0 and len(vx) > 3:
-        vx, vy, vz, constraints, welded_cnt = weld_mesh_vertices_and_constraints(
+        vx, vy, vz, constraints, welded_cnt, weld_remap = weld_mesh_vertices_and_constraints(
             vx,
             vy,
             vz,
             constraints,
             vert_priority,
             weld_tol_m=float(join_weld_tolerance_m),
+            return_remap=True,
         )
+        _finalize_breaklines_after_weld(weld_remap, vx, vy, vz)
         if welded_cnt > 0:
             feedback.pushInfo(
                 f'Seam weld pass (tol {float(join_weld_tolerance_m):.2f}m): '
                 f'welded {welded_cnt:,} near-coincident vertices & cleaned overlapping join edges'
             )
+    else:
+        _finalize_breaklines_after_weld(None, vx, vy, vz)
 
     # 4. Direct Watertight Constrained Delaunay Triangulation + Sloan Edge Recovery
     raw_tris = _delaunay_2d(vx, vy, bounds)

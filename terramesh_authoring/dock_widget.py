@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Simplified 4-Tab Dockable QGIS Authoring Panel (QgsDockWidget) for TerraMesh Corridor Authoring v4.6.0.
+Simplified 4-Tab Dockable QGIS Authoring Panel (QgsDockWidget) for TerraMesh Corridor Authoring v4.6.2.
 
   Tab 1 — Draw:
     * 6 color-coded element cards (Road, Rail, Water, Utility, Footpath, Common Area)
@@ -300,6 +300,9 @@ class TerraMeshDockWidget(QgsDockWidget):
         self._corridor_edit_tool.geometryChanged.connect(self._on_corridor_vertex_changed)
         self._corridor_edit_tool.widthWheelChanged.connect(self._on_corridor_width_wheel)
         self._corridor_edit_tool.reselectRequested.connect(self._on_corridor_edit_reselect)
+        self._corridor_edit_tool.extendModeChanged.connect(self._on_corridor_extend_mode_changed)
+        self._corridor_edit_tool.splitModeChanged.connect(self._on_corridor_split_mode_changed)
+        self._corridor_edit_tool.splitRequested.connect(self._on_corridor_split_requested)
         self._corridor_edit_tool.cancelRequested.connect(self._cancel_active_action)
         self._corridor_edit_tool.toolDeactivated.connect(self._on_map_tool_external_deactivate)
 
@@ -526,6 +529,21 @@ class TerraMeshDockWidget(QgsDockWidget):
         self.swap_pair_btn.clicked.connect(self._on_swap_host_branch)
         self.swap_pair_btn.setVisible(False)
         ctrl_layout.addWidget(self.swap_pair_btn)
+
+        self.split_corridor_btn = QPushButton('Split Corridor (Jig-Cut)')
+        self.split_corridor_btn.setCheckable(True)
+        self.split_corridor_btn.setToolTip(
+            'Click a mid-section of the selected corridor to split it at a perpendicular jig-cut line and trim both new ends back slightly'
+        )
+        self.split_corridor_btn.setStyleSheet(
+            'QPushButton { font-weight: bold; padding: 6px 10px; border: 1px solid #F59E0B; color: #FBBF24; border-radius: 4px; }'
+            'QPushButton:hover { background-color: #B45309; color: #FFFFFF; }'
+            'QPushButton:checked { background-color: #DC2626; color: #FFFFFF; border-color: #EF4444; }'
+            'QPushButton:disabled { border-color: #475569; color: #94A3B8; }'
+        )
+        self.split_corridor_btn.clicked.connect(self._on_toggle_split_corridor)
+        self.split_corridor_btn.setVisible(False)
+        ctrl_layout.addWidget(self.split_corridor_btn)
 
         status_row = QHBoxLayout()
         self.draw_status_lbl = QLabel('Pick an element or connection type and click Draw, or click Auto-Detect / Select.')
@@ -1173,12 +1191,14 @@ class TerraMeshDockWidget(QgsDockWidget):
         self.poly_layer_combo = QgsMapLayerComboBox()
         self.poly_layer_combo.setFilters(QgsMapLayerProxyModel.PolygonLayer)
         self.poly_layer_combo.setAllowEmptyLayer(True)
+        self.poly_layer_combo.setLayer(None)
         self.poly_layer_combo.layerChanged.connect(self._on_layer_binding_changed)
         layer_form.addRow('Common-Area Polygons:', self.poly_layer_combo)
 
         self.junc_layer_combo = QgsMapLayerComboBox()
         self.junc_layer_combo.setFilters(QgsMapLayerProxyModel.PolygonLayer)
         self.junc_layer_combo.setAllowEmptyLayer(True)
+        self.junc_layer_combo.setLayer(None)
         self.junc_layer_combo.layerChanged.connect(self._on_layer_binding_changed)
         layer_form.addRow('Connections / Junctions:', self.junc_layer_combo)
 
@@ -1591,6 +1611,68 @@ class TerraMeshDockWidget(QgsDockWidget):
         if self._mode == 'editing' and self._editing_live_corridor_tool and not self._editing_dirty:
             self._select_tool.pick_at_map_point(map_pt)
 
+    def _on_corridor_extend_mode_changed(self, _end_name: str):
+        self._update_draw_ui_state()
+
+    def _on_toggle_split_corridor(self):
+        if self._mode == 'editing' and self._editing_live_corridor_tool and not self._active_is_polygon:
+            self._corridor_edit_tool.set_split_mode(self.split_corridor_btn.isChecked())
+        else:
+            self.split_corridor_btn.setChecked(False)
+
+    def _on_corridor_split_mode_changed(self, active: bool):
+        self.split_corridor_btn.blockSignals(True)
+        self.split_corridor_btn.setChecked(bool(active))
+        self.split_corridor_btn.blockSignals(False)
+        self._update_draw_ui_state()
+
+    def _on_corridor_split_requested(self, pts_a, pts_b, trim_m: float):
+        if (
+            self._mode != 'editing'
+            or not self._editing_live_corridor_tool
+            or self._active_is_polygon
+            or self._editing_layer is None
+            or self._editing_fid is None
+        ):
+            return
+        if not pts_a or len(pts_a) < 2 or not pts_b or len(pts_b) < 2:
+            return
+        layer = self._editing_layer
+        orig_fid = int(self._editing_fid)
+        try:
+            geom_a = QgsGeometry.fromPolylineXY(list(pts_a))
+            geom_b = QgsGeometry.fromPolylineXY(list(pts_b))
+            attrs = self._collect_palette_attributes()
+            update_existing_feature_attributes(layer, orig_fid, attrs, new_geometry=geom_a)
+            new_fid = commit_new_feature(layer, geom_b, attrs)
+            self._editing_dirty = False
+            self._corridor_edit_tool.load_feature(
+                layer=layer,
+                fid=orig_fid,
+                geom=geom_a,
+                is_polygon=False,
+                corridor_type=self._active_type,
+                width_m=self.pal_width.value(),
+                sample_gap_m=self.pal_gap.value(),
+                show_width_band=self.jig_width_check.isChecked(),
+                show_rungs=self.jig_rungs_check.isChecked(),
+                use_snapping=self.jig_snap_check.isChecked(),
+                width_step=self.pal_width.singleStep(),
+                width_min=self.pal_width.minimum(),
+                width_max=self.pal_width.maximum(),
+                grid_density_m=self.pal_density.value(),
+                grid_rotation_deg=self.pal_rot.value(),
+            )
+            self.iface.mapCanvas().refresh()
+            st = (
+                f'Split corridor #{orig_fid} into #{orig_fid} & #{new_fid} '
+                f'(trimmed {float(trim_m):.1f} m back on each side) — ready to edit or connect.'
+            )
+            self._update_draw_ui_state(status_override=st)
+        except Exception as exc:
+            QMessageBox.critical(self, 'Split Corridor Failed', str(exc))
+            self._update_draw_ui_state()
+
     def _on_roundabout_radius_dragged(self, radius_m: float):
         self._syncing_palette = True
         try:
@@ -1698,7 +1780,7 @@ class TerraMeshDockWidget(QgsDockWidget):
         st = f'Bend · Fillet R {radius_m:.1f}m · {int(segs)} segs · Lead {lead_m:.1f}m · Trail {trail_m:.1f}m · Click Commit / Save'
         self._update_draw_ui_state(status_override=st)
 
-    def _on_layby_params_dragged(self, extra_w: float, taper_s: float, taper_e: float, main_len: float):
+    def _on_layby_params_dragged(self, extra_w: float, width_s: float, width_e: float, taper_s: float, taper_e: float, main_len: float):
         self._syncing_palette = True
         try:
             self.pal_extra_w.setValue(float(extra_w))
@@ -1709,11 +1791,12 @@ class TerraMeshDockWidget(QgsDockWidget):
             self._syncing_palette = False
         ts_txt = '0.0m (Square Cap)' if taper_s < 0.25 else f'{taper_s:.1f}m'
         te_txt = '0.0m (Square Cap)' if taper_e < 0.25 else f'{taper_e:.1f}m'
-        self.pal_layby_len_val.setText(f'{main_len:.1f} m · Start {ts_txt} · End {te_txt}')
+        w_txt = f'{width_s:.1f}->{width_e:.1f}m' if abs(float(width_s) - float(width_e)) > 0.05 else f'{extra_w:.1f}m'
+        self.pal_layby_len_val.setText(f'{main_len:.1f} m · W {w_txt} · Start {ts_txt} · End {te_txt}')
         if self._mode == 'editing' and self._editing_live_layby_tool:
             self._editing_dirty = True
         st = (
-            f'Layby · Main {main_len:.1f}m · Width {extra_w:.1f}m · '
+            f'Layby · Main {main_len:.1f}m · Width {w_txt} · '
             f'Start Taper {ts_txt} · End Taper {te_txt} · Click Commit / Save'
         )
         self._update_draw_ui_state(status_override=st)
@@ -1810,6 +1893,8 @@ class TerraMeshDockWidget(QgsDockWidget):
                     show_width_band=self.jig_width_check.isChecked(),
                     show_rungs=self.jig_rungs_check.isChecked(),
                     use_snapping=self.jig_snap_check.isChecked(),
+                    grid_density_m=self.pal_density.value(),
+                    grid_rotation_deg=self.pal_rot.value(),
                 )
             self._update_draw_ui_state()
 
@@ -1824,6 +1909,8 @@ class TerraMeshDockWidget(QgsDockWidget):
                 show_width_band=self.jig_width_check.isChecked(),
                 show_rungs=self.jig_rungs_check.isChecked(),
                 use_snapping=self.jig_snap_check.isChecked(),
+                grid_density_m=self.pal_density.value(),
+                grid_rotation_deg=self.pal_rot.value(),
             )
 
     def _push_live_style_to_draw_tool(self):
@@ -1834,6 +1921,8 @@ class TerraMeshDockWidget(QgsDockWidget):
             show_width_band=self.jig_width_check.isChecked(),
             show_rungs=self.jig_rungs_check.isChecked(),
             use_snapping=self.jig_snap_check.isChecked(),
+            grid_density_m=self.pal_density.value(),
+            grid_rotation_deg=self.pal_rot.value(),
         )
 
     def _collect_palette_attributes(self) -> dict:
@@ -2002,6 +2091,8 @@ class TerraMeshDockWidget(QgsDockWidget):
             junction_layer=self.junc_layer_combo.currentLayer(),
             type_field=fm['type'],
             width_field=fm['width'],
+            grid_density_m=self.pal_density.value(),
+            grid_rotation_deg=self.pal_rot.value(),
         )
         self._switching_tool = True
         try:
@@ -2248,11 +2339,39 @@ class TerraMeshDockWidget(QgsDockWidget):
             except Exception:
                 return float(default)
 
-        is_conn = bool(
-            layer == self.junc_layer_combo.currentLayer() or 'junction_kind' in names
-        )
+        _valid_conn_kinds = {
+            'junction',
+            'slip_lane',
+            'roundabout',
+            'roundabout_arm',
+            'roundabout_slip',
+            'dual_roundabout_slip',
+            'layby',
+            'taper_connector',
+            'corridor_bend',
+        }
         is_poly = layer.geometryType() == QgsWkbTypes.PolygonGeometry
-        c_type = _f_str(fm['type'], 'common_area' if (is_poly and not is_conn) else 'road').lower()
+        raw_type_val = _f_str(fm['type'], '').lower()
+        raw_jk_val = _f_str('junction_kind', '').lower() if 'junction_kind' in names else ''
+        poly_l_cur = self.poly_layer_combo.currentLayer()
+        junc_l_cur = self.junc_layer_combo.currentLayer()
+
+        # Strictly disassociate Common-Area Polygons from Junction / Connection editing:
+        #   - Any feature typed 'common_area' is ALWAYS edited as a Common-Area Polygon.
+        #   - Any feature on the dedicated Common-Area Polygons layer (when distinct from Connections)
+        #     is NEVER treated as a junction/connection.
+        #   - Even on a mixed polygon layer, only features with an explicit valid junction_kind
+        #     (and non-common_area type) open as connections.
+        if raw_type_val == 'common_area':
+            is_conn = False
+        elif poly_l_cur is not None and layer == poly_l_cur and (junc_l_cur is None or poly_l_cur != junc_l_cur):
+            is_conn = False
+        elif raw_jk_val in _valid_conn_kinds:
+            is_conn = True
+        else:
+            is_conn = False
+
+        c_type = raw_type_val if raw_type_val else ('common_area' if (is_poly and not is_conn) else 'road')
         if c_type not in _CATEGORY_BY_KEY:
             c_type = 'common_area' if (is_poly and not is_conn) else 'road'
 
@@ -2268,8 +2387,8 @@ class TerraMeshDockWidget(QgsDockWidget):
 
         # On-the-fly legacy promotion safety net when clicking an un-migrated connection feature
         promoted_jk = None
-        if is_conn:
-            raw_jk = _f_str('junction_kind', 'junction').lower()
+        if is_conn and c_type != 'common_area' and raw_jk_val in _valid_conn_kinds:
+            raw_jk = raw_jk_val
             needs_promo = (
                 (raw_jk == 'roundabout' and ('cx' not in self._editing_anchor_meta or 'cy' not in self._editing_anchor_meta))
                 or (
@@ -2462,6 +2581,8 @@ class TerraMeshDockWidget(QgsDockWidget):
                 width_step=self.pal_width.singleStep(),
                 width_min=self.pal_width.minimum(),
                 width_max=self.pal_width.maximum(),
+                grid_density_m=self.pal_density.value(),
+                grid_rotation_deg=self.pal_rot.value(),
             )
             if loaded_corr:
                 self._editing_live_corridor_tool = True
@@ -2887,6 +3008,18 @@ class TerraMeshDockWidget(QgsDockWidget):
         self.swap_pair_btn.setVisible(show_swap)
         self.swap_pair_btn.setEnabled(show_swap)
 
+        show_split = (
+            self._mode == 'editing'
+            and self._editing_live_corridor_tool
+            and not self._active_is_polygon
+            and self._corridor_edit_tool.vertex_count() >= 2
+        )
+        self.split_corridor_btn.setVisible(show_split)
+        self.split_corridor_btn.setEnabled(show_split)
+        self.split_corridor_btn.blockSignals(True)
+        self.split_corridor_btn.setChecked(show_split and self._corridor_edit_tool.is_splitting())
+        self.split_corridor_btn.blockSignals(False)
+
         if self._mode == 'drawing':
             n_pts = self._draw_tool.point_count()
             can_save = self._draw_tool.can_commit()
@@ -2898,8 +3031,13 @@ class TerraMeshDockWidget(QgsDockWidget):
             if n_pts == 0 and not self._active_is_polygon:
                 default_st = (
                     f'Drawing {label} (Width {self.pal_width.value():.1f} m) · '
-                    f'Dotted circle = corridor width (Alt+Scroll to resize · snaps within 25 px to matching-type ends & adopts width) · '
-                    f'Left-click to place start · Esc cancel'
+                    f'Snaps to matching-type ends & squared-off layby caps (adopts width + parallel stub) · '
+                    f'Alt+Scroll width · Left-click start · Esc cancel'
+                )
+            elif self._active_is_polygon:
+                default_st = (
+                    f'Drawing {label} ({n_pts} pts · Grid {self.pal_density.value():.1f}m @ {self.pal_rot.value():.0f}°) · '
+                    f'Corner dots show grid spacing & rotation · Right-click or Commit to save · Backspace undo · Esc cancel'
                 )
             else:
                 default_st = (
@@ -2981,8 +3119,8 @@ class TerraMeshDockWidget(QgsDockWidget):
                     self.palette_mode_lbl.setText('Step 2 / 3: Select 2nd Same-Type Corridor (Trailing) for Bend')
                     default_st = 'Click the 2nd existing same-type Corridor to connect with a filleted bend (highlights Cyan).'
                 else:
-                    self.palette_mode_lbl.setText('Step 2 / 3: Select 2nd Same-Type Element to Pair')
-                    default_st = 'Click the 2nd existing same-type Corridor, Bend, Taper, Layby, Junction, or Roundabout (highlights Cyan).'
+                    self.palette_mode_lbl.setText('Step 2 / 3: Select 2nd Element (Same Type, or Footpath onto Road)')
+                    default_st = 'Click the 2nd existing same-type Element — or Footpath onto Road — (Corridor, Bend, Taper, Layby, Junction, or Roundabout; highlights Cyan).'
             else:
                 bw = self._junction_tool.adopted_branch_width()
                 if eff_k == 'taper_connector':
@@ -3060,9 +3198,26 @@ class TerraMeshDockWidget(QgsDockWidget):
             elif self._editing_live_corridor_tool:
                 vc = self._corridor_edit_tool.vertex_count()
                 if self._active_is_polygon:
-                    default_ed = f'Polygon Vertex Edit ({vc} pts) · Drag orange vertices · Drag cyan midpoints to insert · Right-click vertex to delete · Commit / Save'
+                    default_ed = (
+                        f'Polygon Vertex Edit ({vc} pts · Grid {self.pal_density.value():.1f}m @ {self.pal_rot.value():.0f}°) · '
+                        f'Corner dots preview grid · Drag orange vertices · Drag cyan midpoints to insert · Right-click vertex to delete · Commit / Save'
+                    )
+                elif self._corridor_edit_tool.is_splitting():
+                    default_ed = (
+                        f'Split Corridor Jig-Cut ({vc} pts) · Hover over mid-section to position cut line · '
+                        f'Left-click to split & trim ends back · Right-click / Esc cancel'
+                    )
+                elif self._corridor_edit_tool.is_extending():
+                    ext_end = self._corridor_edit_tool.extend_end()
+                    default_ed = (
+                        f'Continuing Corridor from {ext_end} cap ({vc} pts) · '
+                        f'Left-click add vertex · Backspace undo · Right-click / Double-click / Esc finish extending · Commit / Save'
+                    )
                 else:
-                    default_ed = f'Corridor Vertex Edit ({vc} pts) · Drag orange vertices · Drag cyan midpoints to insert · Right-click vertex to delete · Ctrl+Click extend · Alt+Scroll width · Commit / Save'
+                    default_ed = (
+                        f'Corridor Vertex Edit ({vc} pts) · Click green "+" cap handle to continue · '
+                        f'Use Split Corridor for jig-cut · Drag vertices/midpoints · Alt+Scroll width · Commit / Save'
+                    )
             else:
                 default_ed = 'Modify attributes below and click Commit / Save (connections regenerate geometry automatically).'
             self.draw_status_lbl.setText(status_override or default_ed)
@@ -3121,6 +3276,11 @@ class TerraMeshDockWidget(QgsDockWidget):
                 self.poly_layer_combo.setLayer(found['poly'])
             if found['junc'] is not None:
                 self.junc_layer_combo.setLayer(found['junc'])
+            elif (
+                self.junc_layer_combo.currentLayer() is not None
+                and self.junc_layer_combo.currentLayer() == self.poly_layer_combo.currentLayer()
+            ):
+                self.junc_layer_combo.setLayer(None)
             if found['dtm'] is not None:
                 self.dtm_combo.setLayer(found['dtm'])
             if found['dsm'] is not None:
@@ -3133,6 +3293,13 @@ class TerraMeshDockWidget(QgsDockWidget):
         line_l = self.line_layer_combo.currentLayer()
         poly_l = self.poly_layer_combo.currentLayer()
         junc_l = self.junc_layer_combo.currentLayer()
+        if junc_l is not None and poly_l is not None and junc_l == poly_l:
+            junc_l = None
+            self._reconnecting_layers = True
+            try:
+                self.junc_layer_combo.setLayer(None)
+            finally:
+                self._reconnecting_layers = False
 
         added_cols = 0
         if self.add_missing_check.isChecked():

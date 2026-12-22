@@ -15,13 +15,19 @@ from qgis.core import (
     QgsEditorWidgetSetup,
     QgsFillSymbol,
     QgsLineSymbol,
+    QgsMarkerSymbol,
     QgsProperty,
     QgsRendererCategory,
     QgsSimpleFillSymbolLayer,
     QgsSimpleLineSymbolLayer,
+    QgsSimpleMarkerSymbolLayer,
     QgsSymbolLayer,
     QgsUnitTypes,
 )
+try:
+    from qgis.core import QgsGeometryGeneratorSymbolLayer
+except Exception:
+    QgsGeometryGeneratorSymbolLayer = None
 
 # 6 confirmed corridor & common-area categories:
 # (key, label, fill_hex, accent_hex, default_width_m, line_style, default_z_rule, default_poly_grid_m, default_sample_gap_m)
@@ -290,16 +296,51 @@ def apply_corridor_map_unit_style(
         iface.layerTreeView().refreshLayerSymbology(layer.id())
 
 
+def _build_polygon_grid_indicator_expression(
+    grid_density_field: str = 'grid_density_m',
+    grid_rotation_field: str = 'grid_rotation_deg',
+) -> str:
+    """
+    Build a QGIS 3.28+ Geometry Generator expression that renders a compact
+    indicative patch of rotated grid points in one corner of each common-area
+    polygon to visually describe its grid spacing and rotation angle.
+    """
+    df = str(grid_density_field or 'grid_density_m').replace('"', '')
+    rf = str(grid_rotation_field or 'grid_rotation_deg').replace('"', '')
+    return (
+        f"""with_variable('step', max(0.5, coalesce("{df}", 10.0)), """
+        f"""with_variable('th', radians(coalesce("{rf}", 0.0) % 180.0), """
+        """with_variable('ct', cos(@th), """
+        """with_variable('st', sin(@th), """
+        """with_variable('c0', make_point(x_min($geometry), y_min($geometry)), """
+        """with_variable('org', coalesce(closest_point(buffer($geometry, -@step * 0.35), @c0), """
+        """closest_point($geometry, @c0), point_on_surface($geometry), centroid($geometry)), """
+        """collect_geometries(array_slice(array_filter(array_foreach(generate_series(0, 48), """
+        """with_variable('iu', (@element % 7) - 3, """
+        """with_variable('iv', floor(@element / 7) - 3, """
+        """make_point(x(@org) + (@iu * @step) * @ct - (@iv * @step) * @st, """
+        """y(@org) + (@iu * @step) * @st + (@iv * @step) * @ct)))), """
+        """contains($geometry, @element)), 0, 15)))))))"""
+    )
+
+
 def apply_polygon_area_style(
     layer,
     type_field: str = 'corridor_type',
+    grid_density_field: str = 'grid_density_m',
+    grid_rotation_field: str = 'grid_rotation_deg',
     iface=None,
 ):
     """
-    Apply semi-transparent categorized fill + crisp outline to Polygon common-area
-    layers so the underlying georeferenced aerial image stays clearly visible.
+    Apply semi-transparent categorized fill + crisp outline + corner indicative
+    rotated grid dots to Polygon common-area layers so the underlying aerial
+    image stays clearly visible while grid spacing and rotation are immediately legible.
     """
     mm_units = _mm_units_enum()
+    grid_expr = _build_polygon_grid_indicator_expression(
+        grid_density_field=grid_density_field,
+        grid_rotation_field=grid_rotation_field,
+    )
     categories = []
 
     for key, label, fill_hex, accent_hex, *_rest in CORRIDOR_CATEGORIES:
@@ -314,6 +355,27 @@ def apply_polygon_area_style(
         fill_layer.setStrokeWidth(0.75)
         fill_layer.setStrokeWidthUnit(mm_units)
         symbol.appendSymbolLayer(fill_layer)
+
+        if QgsGeometryGeneratorSymbolLayer is not None:
+            try:
+                gg_layer = QgsGeometryGeneratorSymbolLayer.create({
+                    'geometryModifier': grid_expr,
+                    'SymbolType': 'Marker',
+                })
+                if gg_layer is not None:
+                    mk_sym = QgsMarkerSymbol()
+                    mk_sym.deleteSymbolLayer(0)
+                    dot = QgsSimpleMarkerSymbolLayer()
+                    dot.setColor(QColor(accent_hex))
+                    dot.setStrokeColor(QColor('#FFFFFF'))
+                    dot.setStrokeWidth(0.35)
+                    dot.setSize(1.8)
+                    dot.setSizeUnit(mm_units)
+                    mk_sym.appendSymbolLayer(dot)
+                    gg_layer.setSubSymbol(mk_sym)
+                    symbol.appendSymbolLayer(gg_layer)
+            except Exception:
+                pass
 
         categories.append(QgsRendererCategory(key, symbol, label))
 

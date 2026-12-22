@@ -34,6 +34,7 @@ from .junction_solver import (
     _closest_corridor_endpoints,
     _composite_width_and_edge_at_station,
     _kerb_edge_at_station,
+    _pair_types_compatible,
     _polyline_vertex_stations,
     _sample_circle_arc_pts,
     build_composite_host_chain,
@@ -88,6 +89,7 @@ _OPEN_HAND_CURSOR = Qt.CursorShape.OpenHandCursor if hasattr(Qt, 'CursorShape') 
 _CLOSED_HAND_CURSOR = Qt.CursorShape.ClosedHandCursor if hasattr(Qt, 'CursorShape') else Qt.ClosedHandCursor
 _SIZE_ALL_CURSOR = Qt.CursorShape.SizeAllCursor if hasattr(Qt, 'CursorShape') else Qt.SizeAllCursor
 _DOT_LINE = Qt.PenStyle.DotLine if hasattr(Qt, 'PenStyle') else Qt.DotLine
+_DASH_LINE = Qt.PenStyle.DashLine if hasattr(Qt, 'PenStyle') else Qt.DashLine
 _ICON_CIRCLE = (
     QgsRubberBand.IconType.ICON_CIRCLE
     if hasattr(QgsRubberBand, 'IconType')
@@ -262,12 +264,123 @@ def _build_corridor_ribbon_and_rungs(pts: list, width_m: float, sample_gap_m: fl
     return ring, rungs
 
 
+def _compute_polygon_corner_grid_indicator(
+    ring_xy: list,
+    density_m: float,
+    rotation_deg: float,
+    max_pts: int = 16,
+) -> tuple:
+    """
+    Compute a compact indicative patch of rotated grid points anchored in one
+    corner of a common-area polygon (plus short grid connector lines between
+    adjacent corner sample points) to visually describe grid size and rotation.
+    Uses the exact same rotated (u, v) lattice basis as _build_rotated_polygon_grid.
+    Returns (points_qgs: list[QgsPointXY], grid_lines: list[list[QgsPointXY]]).
+    """
+    if not ring_xy or len(ring_xy) < 3:
+        return [], []
+    ext = [(float(p[0]), float(p[1])) for p in ring_xy]
+    if len(ext) > 1 and math.hypot(ext[0][0] - ext[-1][0], ext[0][1] - ext[-1][1]) < 1e-6:
+        ext = ext[:-1]
+    if len(ext) < 3:
+        return [], []
+
+    def _pt_in_ring(px: float, py: float, poly: list) -> bool:
+        inside = False
+        n_p = len(poly)
+        j = n_p - 1
+        for i in range(n_p):
+            xi, yi = poly[i]
+            xj, yj = poly[j]
+            if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / (yj - yi + 1e-18) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    step = max(0.5, float(density_m))
+    theta = math.radians(float(rotation_deg) % 180.0)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    cx = sum(p[0] for p in ext) / float(len(ext))
+    cy = sum(p[1] for p in ext) / float(len(ext))
+
+    def _to_uv(wx: float, wy: float) -> tuple:
+        dx = wx - cx
+        dy = wy - cy
+        return (dx * cos_t + dy * sin_t, -dx * sin_t + dy * cos_t)
+
+    def _to_xy(u_val: float, v_val: float) -> tuple:
+        return (cx + u_val * cos_t - v_val * sin_t, cy + u_val * sin_t + v_val * cos_t)
+
+    # Order polygon corners from bottom-left (min x + y) so the patch anchors cleanly in one corner
+    corners_sorted = sorted(ext, key=lambda p: (p[0] + p[1], p[1], p[0]))
+    anchor_candidates = list(corners_sorted)
+    if _pt_in_ring(cx, cy, ext):
+        anchor_candidates.append((cx, cy))
+
+    found_cells = {}
+    anchor_ref = corners_sorted[0]
+    for cand_pt in anchor_candidates:
+        ua, va = _to_uv(cand_pt[0], cand_pt[1])
+        iu0 = int(round(ua / step))
+        iv0 = int(round(va / step))
+        local_cells = {}
+        for di in range(-4, 5):
+            for dj in range(-4, 5):
+                iu = iu0 + di
+                iv = iv0 + dj
+                wx, wy = _to_xy(float(iu) * step, float(iv) * step)
+                if _pt_in_ring(wx, wy, ext):
+                    local_cells[(iu, iv)] = (wx, wy)
+        if local_cells:
+            found_cells = local_cells
+            anchor_ref = cand_pt
+            break
+
+    if not found_cells:
+        # Polygon is smaller than 1 grid step: show a single interior orientation cross
+        ref_x, ref_y = (cx, cy) if _pt_in_ring(cx, cy, ext) else ext[0]
+        xs = [p[0] for p in ext]
+        ys = [p[1] for p in ext]
+        span = max(0.5, min(max(xs) - min(xs), max(ys) - min(ys)))
+        arm = min(step * 0.5, span * 0.28)
+        if arm > 1e-3:
+            p0 = QgsPointXY(ref_x, ref_y)
+            pu = QgsPointXY(ref_x + arm * cos_t, ref_y + arm * sin_t)
+            pv = QgsPointXY(ref_x - arm * sin_t, ref_y + arm * cos_t)
+            return [p0], [[p0, pu], [p0, pv]]
+        return [], []
+
+    # Keep the closest max_pts points to the chosen corner so they form a tight indicative corner cluster
+    ranked = sorted(
+        found_cells.items(),
+        key=lambda kv: (
+            math.hypot(kv[1][0] - anchor_ref[0], kv[1][1] - anchor_ref[1]),
+            kv[0][0] + kv[0][1],
+        ),
+    )[:max(1, int(max_pts))]
+    kept = dict(ranked)
+    pts_qgs = [QgsPointXY(xy[0], xy[1]) for _idx, xy in ranked]
+
+    # Connect immediate (+u) and (+v) grid neighbors inside the corner cluster to visually show spacing & rotation
+    grid_lines = []
+    for (iu, iv), xy in kept.items():
+        if (iu + 1, iv) in kept:
+            nx, ny = kept[(iu + 1, iv)]
+            grid_lines.append([QgsPointXY(xy[0], xy[1]), QgsPointXY(nx, ny)])
+        if (iu, iv + 1) in kept:
+            nx, ny = kept[(iu, iv + 1)]
+            grid_lines.append([QgsPointXY(xy[0], xy[1]), QgsPointXY(nx, ny)])
+
+    return pts_qgs, grid_lines
+
+
 class TerraMeshDrawTool(QgsMapTool):
     """
     Live map-unit rubberband authoring tool for corridor LineStrings and common-area Polygons.
     Before placing the first corridor vertex, displays a crosshair + circular dotted width
     marker (adjusted live via Alt+MouseWheel) and snaps within 25 px to any matching-type
-    corridor or feature endpoint while adopting its width.
+    corridor, feature endpoint, or squared-off layby cap while adopting its width.
     """
 
     pointsChanged = pyqtSignal(int)
@@ -294,6 +407,8 @@ class TerraMeshDrawTool(QgsMapTool):
         self._width_max = 250.0
         self._width_step = 0.5
         self._sample_gap_m = 12.0
+        self._grid_density_m = 10.0
+        self._grid_rotation_deg = 0.0
         self._show_width_band = True
         self._show_rungs = True
         self._use_snapping = True
@@ -304,6 +419,7 @@ class TerraMeshDrawTool(QgsMapTool):
         self._snap_candidates = []
         self._snap_target = None
         self._snap_width_overridden = False
+        self._layby_cap_anchor = None
         self._is_active = False
         self._wheel_filter = _AltWheelEventFilter(self)
 
@@ -328,6 +444,18 @@ class TerraMeshDrawTool(QgsMapTool):
         self._snap_ring_rb.setIconSize(11)
         self._snap_ring_rb.setWidth(2)
 
+        self._layby_stub_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._layby_stub_rb.setWidth(3)
+
+        self._grid_axes_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._grid_axes_rb.setWidth(1)
+        self._grid_axes_rb.setLineStyle(_DOT_LINE)
+
+        self._grid_pts_rb = QgsRubberBand(canvas, _POINT_GEOM)
+        self._grid_pts_rb.setIcon(_ICON_CIRCLE)
+        self._grid_pts_rb.setIconSize(6)
+        self._grid_pts_rb.setWidth(2)
+
         self._apply_colors()
 
     def configure(
@@ -346,6 +474,8 @@ class TerraMeshDrawTool(QgsMapTool):
         junction_layer=None,
         type_field: str = 'corridor_type',
         width_field: str = 'width_m',
+        grid_density_m: float = 10.0,
+        grid_rotation_deg: float = 0.0,
     ):
         self._layer = layer
         self._junction_layer = junction_layer
@@ -359,6 +489,8 @@ class TerraMeshDrawTool(QgsMapTool):
         self._width_m = max(self._width_min, min(self._width_max, float(width_m)))
         self._user_width_m = self._width_m
         self._sample_gap_m = max(0.5, float(sample_gap_m))
+        self._grid_density_m = max(0.5, float(grid_density_m))
+        self._grid_rotation_deg = float(grid_rotation_deg) % 180.0
         self._show_width_band = bool(show_width_band)
         self._show_rungs = bool(show_rungs)
         self._use_snapping = bool(use_snapping)
@@ -366,6 +498,7 @@ class TerraMeshDrawTool(QgsMapTool):
         self._hover_layer_pt = None
         self._snap_target = None
         self._snap_width_overridden = False
+        self._layby_cap_anchor = None
         self._refresh_snap_candidates()
         self._apply_colors()
         self._clear_rubberbands()
@@ -381,6 +514,8 @@ class TerraMeshDrawTool(QgsMapTool):
         show_width_band: bool = None,
         show_rungs: bool = None,
         use_snapping: bool = None,
+        grid_density_m: float = None,
+        grid_rotation_deg: float = None,
     ):
         type_changed = False
         if corridor_type is not None:
@@ -395,6 +530,10 @@ class TerraMeshDrawTool(QgsMapTool):
                 self._snap_width_overridden = True
         if sample_gap_m is not None:
             self._sample_gap_m = max(0.5, float(sample_gap_m))
+        if grid_density_m is not None:
+            self._grid_density_m = max(0.5, float(grid_density_m))
+        if grid_rotation_deg is not None:
+            self._grid_rotation_deg = float(grid_rotation_deg) % 180.0
         if show_width_band is not None:
             self._show_width_band = bool(show_width_band)
         if show_rungs is not None:
@@ -418,6 +557,8 @@ class TerraMeshDrawTool(QgsMapTool):
         rung_col.setAlpha(155)
         snap_col = QColor('#22D3EE')
         snap_col.setAlpha(245)
+        grid_line_col = QColor(accent_hex)
+        grid_line_col.setAlpha(165)
 
         self._fill_rb.setFillColor(fill_col)
         self._fill_rb.setStrokeColor(stroke_col)
@@ -426,6 +567,9 @@ class TerraMeshDrawTool(QgsMapTool):
         self._vertex_rb.setColor(stroke_col)
         self._init_circle_rb.setColor(snap_col if self._snap_target is not None else stroke_col)
         self._snap_ring_rb.setColor(snap_col)
+        self._layby_stub_rb.setColor(snap_col)
+        self._grid_axes_rb.setColor(grid_line_col)
+        self._grid_pts_rb.setColor(stroke_col)
 
     def _clear_rubberbands(self):
         self._fill_rb.reset(_POLY_GEOM)
@@ -434,6 +578,9 @@ class TerraMeshDrawTool(QgsMapTool):
         self._vertex_rb.reset(_POINT_GEOM)
         self._init_circle_rb.reset(_LINE_GEOM)
         self._snap_ring_rb.reset(_POINT_GEOM)
+        self._layby_stub_rb.reset(_LINE_GEOM)
+        self._grid_axes_rb.reset(_LINE_GEOM)
+        self._grid_pts_rb.reset(_POINT_GEOM)
 
     def cleanup(self):
         self._wheel_filter.uninstall()
@@ -445,6 +592,9 @@ class TerraMeshDrawTool(QgsMapTool):
             self._vertex_rb,
             self._init_circle_rb,
             self._snap_ring_rb,
+            self._layby_stub_rb,
+            self._grid_axes_rb,
+            self._grid_pts_rb,
         ):
             try:
                 self.canvas.scene().removeItem(rb)
@@ -603,16 +753,97 @@ class TerraMeshDrawTool(QgsMapTool):
                                 'priority': 1,
                             })
                     elif jkind == 'layby':
-                        pw = _clamp_w(meta.get('parent_width_m', def_w))
-                        for key in ('bay_start_pt', 'bay_end_pt'):
-                            bp = meta.get(key)
-                            if isinstance(bp, (list, tuple)) and len(bp) >= 2:
-                                self._snap_candidates.append({
-                                    'pt': _to_layer_xy(bp[0], bp[1]),
-                                    'width_m': pw,
-                                    'label': 'Layby end',
-                                    'priority': 2,
-                                })
+                        def _to_layer_dir(ox, oy, dx_j, dy_j):
+                            p0_l = _to_layer_xy(ox, oy)
+                            p1_l = _to_layer_xy(ox + dx_j, oy + dy_j)
+                            vx_l = float(p1_l.x()) - float(p0_l.x())
+                            vy_l = float(p1_l.y()) - float(p0_l.y())
+                            vl = math.hypot(vx_l, vy_l)
+                            if vl <= 1e-9:
+                                return None
+                            return (vx_l / vl, vy_l / vl)
+
+                        def _fallback_square_cap_from_geom(end_tag: str, w_est: float):
+                            g_lb = jf.geometry()
+                            if g_lb is None or g_lb.isNull() or g_lb.isEmpty():
+                                return None, None, w_est
+                            polys = g_lb.asMultiPolygon() if g_lb.isMultipart() else [g_lb.asPolygon()]
+                            if not polys or not polys[0] or not polys[0][0]:
+                                return None, None, w_est
+                            ring_pts = [(float(rp.x()), float(rp.y())) for rp in polys[0][0]]
+                            if len(ring_pts) < 4:
+                                return None, None, w_est
+                            ref_pt = meta.get('bay_start_pt') if end_tag == 'start' else meta.get('bay_end_pt')
+                            opp_pt = meta.get('bay_end_pt') if end_tag == 'start' else meta.get('bay_start_pt')
+                            if not (isinstance(ref_pt, (list, tuple)) and len(ref_pt) >= 2):
+                                return None, None, w_est
+                            rx, ry = float(ref_pt[0]), float(ref_pt[1])
+                            best_edge = None
+                            best_score = float('inf')
+                            for ei in range(len(ring_pts) - 1):
+                                a0 = ring_pts[ei]
+                                a1 = ring_pts[ei + 1]
+                                d0 = math.hypot(a0[0] - rx, a0[1] - ry)
+                                d1 = math.hypot(a1[0] - rx, a1[1] - ry)
+                                el = math.hypot(a1[0] - a0[0], a1[1] - a0[1])
+                                if min(d0, d1) <= max(1.0, w_est * 0.5) and abs(el - w_est) <= max(0.8, w_est * 0.35):
+                                    sc = min(d0, d1) + abs(el - w_est)
+                                    if sc < best_score:
+                                        best_score = sc
+                                        best_edge = (a0, a1, el)
+                            if best_edge is None:
+                                return None, None, w_est
+                            a0, a1, el = best_edge
+                            mid_c = (0.5 * (a0[0] + a1[0]), 0.5 * (a0[1] + a1[1]))
+                            tx_c = -(a1[1] - a0[1]) / max(1e-6, el)
+                            ty_c = (a1[0] - a0[0]) / max(1e-6, el)
+                            if isinstance(opp_pt, (list, tuple)) and len(opp_pt) >= 2:
+                                ox_v = rx - float(opp_pt[0])
+                                oy_v = ry - float(opp_pt[1])
+                                if tx_c * ox_v + ty_c * oy_v < 0.0:
+                                    tx_c, ty_c = -tx_c, -ty_c
+                            return mid_c, (tx_c, ty_c), el
+
+                        raw_lb_t = max(0.0, _safe_float(jf, 'taper_length_m', 12.0))
+                        raw_lb_w = max(0.5, _safe_float(jf, 'extra_width_m', 3.5))
+                        for end_tag, sq_key, t_key, mid_key, dir_key, w_key, cap_w_key in (
+                            ('start', 'square_start', 'taper_start_m', 'cap_start_mid_pt', 'cap_start_out_dir', 'width_start_m', 'cap_start_width_m'),
+                            ('end', 'square_end', 'taper_end_m', 'cap_end_mid_pt', 'cap_end_out_dir', 'width_end_m', 'cap_end_width_m'),
+                        ):
+                            t_val = float(meta[t_key]) if t_key in meta else raw_lb_t
+                            is_sq = bool(meta.get(sq_key, False)) or (t_val < 0.25)
+                            if not is_sq:
+                                continue
+                            lb_w_end = max(
+                                0.5,
+                                float(meta.get(cap_w_key) or 0.0)
+                                or float(meta.get(w_key, meta.get('extra_width_m', raw_lb_w))),
+                            )
+                            cap_mid = meta.get(mid_key)
+                            cap_dir = meta.get(dir_key)
+                            if not (isinstance(cap_mid, (list, tuple)) and len(cap_mid) >= 2) or not (isinstance(cap_dir, (list, tuple)) and len(cap_dir) >= 2):
+                                fb_mid, fb_dir, fb_w = _fallback_square_cap_from_geom(end_tag, lb_w_end)
+                                if not (isinstance(cap_mid, (list, tuple)) and len(cap_mid) >= 2):
+                                    cap_mid = fb_mid
+                                if not (isinstance(cap_dir, (list, tuple)) and len(cap_dir) >= 2):
+                                    cap_dir = fb_dir
+                                if fb_w and fb_w >= 0.5 and float(meta.get(cap_w_key) or 0.0) <= 0.0:
+                                    lb_w_end = fb_w
+                            if not (isinstance(cap_mid, (list, tuple)) and len(cap_mid) >= 2):
+                                continue
+                            dir_l = (
+                                _to_layer_dir(float(cap_mid[0]), float(cap_mid[1]), float(cap_dir[0]), float(cap_dir[1]))
+                                if (isinstance(cap_dir, (list, tuple)) and len(cap_dir) >= 2)
+                                else None
+                            )
+                            self._snap_candidates.append({
+                                'pt': _to_layer_xy(cap_mid[0], cap_mid[1]),
+                                'width_m': _clamp_w(lb_w_end),
+                                'label': 'Layby square cap',
+                                'priority': 1,
+                                'layby_cap_dir': dir_l,
+                                'layby_cap_width_m': float(lb_w_end),
+                            })
             except Exception:
                 pass
 
@@ -732,8 +963,11 @@ class TerraMeshDrawTool(QgsMapTool):
         return len(self._layer_points)
 
     def can_commit(self) -> bool:
-        min_pts = 3 if self._is_polygon else 2
-        return len(self._layer_points) >= min_pts
+        if self._is_polygon:
+            return len(self._layer_points) >= 3
+        if self._layby_cap_anchor is not None:
+            return len(self._layer_points) >= 3
+        return len(self._layer_points) >= 2
 
     def build_layer_geometry(self):
         if not self.can_commit():
@@ -747,7 +981,11 @@ class TerraMeshDrawTool(QgsMapTool):
 
     def undo_last_point(self):
         if self._layer_points:
-            self._layer_points.pop()
+            if self._layby_cap_anchor is not None and len(self._layer_points) <= 2:
+                self._layer_points = []
+                self._layby_cap_anchor = None
+            else:
+                self._layer_points.pop()
             if not self._layer_points and not self._is_polygon:
                 self._seed_initial_hover_from_cursor()
             self._refresh_rubberbands()
@@ -758,6 +996,7 @@ class TerraMeshDrawTool(QgsMapTool):
         self._hover_layer_pt = None
         self._snap_target = None
         self._snap_width_overridden = False
+        self._layby_cap_anchor = None
         self._refresh_snap_candidates()
         self._apply_colors()
         self._clear_rubberbands()
@@ -789,6 +1028,12 @@ class TerraMeshDrawTool(QgsMapTool):
                 if self._snap_target is not None:
                     snap_g = QgsGeometry.fromPointXY(QgsPointXY(cx, cy))
                     self._snap_ring_rb.setToGeometry(self._geom_to_canvas(snap_g), None)
+                    cap_dir = self._snap_target.get('layby_cap_dir')
+                    if cap_dir is not None:
+                        ext_len = max(1.0, min(4.0, float(self._width_m) * 0.5))
+                        p_ext = QgsPointXY(cx + cap_dir[0] * ext_len, cy + cap_dir[1] * ext_len)
+                        stub_g = QgsGeometry.fromPolylineXY([QgsPointXY(cx, cy), p_ext])
+                        self._layby_stub_rb.setToGeometry(self._geom_to_canvas(stub_g), None)
             return
 
         # Vertex dots for placed points
@@ -809,6 +1054,19 @@ class TerraMeshDrawTool(QgsMapTool):
                 ring = list(preview_pts) + [preview_pts[0]]
                 poly_g = QgsGeometry.fromPolygonXY([ring])
                 self._fill_rb.setToGeometry(self._geom_to_canvas(poly_g), None)
+                grid_pts, grid_lines = _compute_polygon_corner_grid_indicator(
+                    [(p.x(), p.y()) for p in preview_pts],
+                    self._grid_density_m,
+                    self._grid_rotation_deg,
+                )
+                if grid_lines:
+                    self._grid_axes_rb.setToGeometry(
+                        self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY(grid_lines)), None
+                    )
+                if grid_pts:
+                    self._grid_pts_rb.setToGeometry(
+                        self._geom_to_canvas(QgsGeometry.fromMultiPointXY(grid_pts)), None
+                    )
             line_g = QgsGeometry.fromPolylineXY(preview_pts)
             self._line_rb.setToGeometry(self._geom_to_canvas(line_g), None)
         else:
@@ -841,6 +1099,7 @@ class TerraMeshDrawTool(QgsMapTool):
         self._hover_layer_pt = None
         self._snap_target = None
         self._snap_width_overridden = False
+        self._layby_cap_anchor = None
         self._clear_rubberbands()
         super().deactivate()
         if was_active:
@@ -866,18 +1125,40 @@ class TerraMeshDrawTool(QgsMapTool):
                     if self._hover_layer_pt is not None
                     else self._event_to_layer_point(event)
                 )
+                snapped_cap_dir = None
                 if self._snap_target is not None:
                     self._user_width_m = self._width_m
+                    snapped_cap_dir = self._snap_target.get('layby_cap_dir')
                     self._snap_target = None
                     self._snap_width_overridden = False
                     self._apply_colors()
-            else:
-                pt = self._event_to_layer_point(event)
-                if self._layer_points:
-                    # Ignore accidental zero-distance duplicate clicks
-                    tol = max(1e-6, self.canvas.mapUnitsPerPixel() * 1.5)
-                    if self._layer_points[-1].distance(pt) < tol * 0.25:
-                        return
+                self._layer_points.append(pt)
+                if snapped_cap_dir is not None:
+                    ext_len = max(1.0, min(4.0, float(self._width_m) * 0.5))
+                    ext_pt = QgsPointXY(
+                        float(pt.x()) + float(snapped_cap_dir[0]) * ext_len,
+                        float(pt.y()) + float(snapped_cap_dir[1]) * ext_len,
+                    )
+                    self._layer_points.append(ext_pt)
+                    self._layby_cap_anchor = {
+                        'pt': QgsPointXY(pt.x(), pt.y()),
+                        'dir': (float(snapped_cap_dir[0]), float(snapped_cap_dir[1])),
+                        'ext_len': float(ext_len),
+                        'width_m': float(self._width_m),
+                    }
+                    self._hover_layer_pt = ext_pt
+                else:
+                    self._layby_cap_anchor = None
+                    self._hover_layer_pt = pt
+                self._refresh_rubberbands()
+                self.pointsChanged.emit(len(self._layer_points))
+                return
+            pt = self._event_to_layer_point(event)
+            if self._layer_points:
+                # Ignore accidental zero-distance duplicate clicks
+                tol = max(1e-6, self.canvas.mapUnitsPerPixel() * 1.5)
+                if self._layer_points[-1].distance(pt) < tol * 0.25:
+                    return
             self._layer_points.append(pt)
             self._hover_layer_pt = pt
             self._refresh_rubberbands()
@@ -1077,12 +1358,81 @@ class TerraMeshSelectTool(QgsMapTool):
             self.cancelRequested.emit()
 
 
+def _compute_corridor_split_jig(pts_xy: list, click_x: float, click_y: float, width_m: float):
+    """
+    Compute a perpendicular 'jig-cut' split along the mid-section of a corridor polyline
+    and trim both newly created ends back slightly so they form a clean working gap.
+
+    Returns dict {
+        'station': float,
+        'trim_m': float,
+        'cut_line': [QgsPointXY, QgsPointXY],
+        'cap_a': [QgsPointXY, QgsPointXY],
+        'cap_b': [QgsPointXY, QgsPointXY],
+        'pts_a': [QgsPointXY, ...],
+        'pts_b': [QgsPointXY, ...],
+        'dist_to_cl': float,
+    } or None if the corridor is too short to split cleanly.
+    """
+    if not pts_xy or len(pts_xy) < 2:
+        return None
+    tot = polyline_length(pts_xy)
+    w = max(0.5, float(width_m))
+    trim_m = min(2.0, max(0.5, 0.25 * w))
+    trim_m = min(trim_m, tot * 0.14)
+    min_half_len = max(1.0, min(2.5, tot * 0.12))
+    min_margin = trim_m + min_half_len
+    if tot <= 2.0 * min_margin + 0.15:
+        return None
+
+    proj = project_point_onto_polyline(pts_xy, float(click_x), float(click_y))
+    s_cut = max(min_margin, min(tot - min_margin, float(proj['station'])))
+    cx, cy, tx, ty = polyline_point_and_tangent_at_station(pts_xy, s_cut)
+    nx, ny = -ty, tx
+    cut_half = max(w * 0.72, 2.0)
+
+    raw_a = clip_polyline_ends(pts_xy, 0.0, max(0.0, tot - (s_cut - trim_m)))
+    raw_b = clip_polyline_ends(pts_xy, max(0.0, s_cut + trim_m), 0.0)
+    if not raw_a or len(raw_a) < 2 or not raw_b or len(raw_b) < 2:
+        return None
+
+    ax, ay, atx, aty = polyline_point_and_tangent_at_station(pts_xy, max(0.0, s_cut - trim_m))
+    bx, by, btx, bty = polyline_point_and_tangent_at_station(pts_xy, min(tot, s_cut + trim_m))
+    anx, any_ = -aty, atx
+    bnx, bny = -bty, btx
+    hw = 0.5 * w
+
+    return {
+        'station': float(s_cut),
+        'trim_m': float(trim_m),
+        'dist_to_cl': float(proj['dist']),
+        'cut_line': [
+            QgsPointXY(cx - nx * cut_half, cy - ny * cut_half),
+            QgsPointXY(cx + nx * cut_half, cy + ny * cut_half),
+        ],
+        'cap_a': [
+            QgsPointXY(ax - anx * hw, ay - any_ * hw),
+            QgsPointXY(ax + anx * hw, ay + any_ * hw),
+        ],
+        'cap_b': [
+            QgsPointXY(bx - bnx * hw, by - bny * hw),
+            QgsPointXY(bx + bnx * hw, by + bny * hw),
+        ],
+        'pts_a': [QgsPointXY(float(p[0]), float(p[1])) for p in raw_a],
+        'pts_b': [QgsPointXY(float(p[0]), float(p[1])) for p in raw_b],
+    }
+
+
 class TerraMeshCorridorEditTool(QgsMapTool):
     """
     Direct in-plugin vertex & width editing jig for existing Corridor LineStrings
     (and Common-Area Polygons) — no need to toggle QGIS native layer editing mode.
       - Drag orange vertex handles to move vertices (live corridor width preview)
       - Click or drag cyan midpoint handles to insert a new vertex on any segment
+      - Click either green '+' handle just outside the start/end corridor cap to
+        continue drawing the corridor interactively (Right-click / Double-click / Esc finishes)
+      - Toggle 'Split Corridor' to hover a perpendicular jig-cut line over any mid-section
+        and click to split into 2 trimmed-back corridors
       - Right-click any vertex handle (or select + Delete/Backspace) to remove a vertex
       - Ctrl + Left-click on map to extend a corridor from its nearest endpoint
       - Hold Alt + MouseWheel to spin corridor width live (same step/range as spinner)
@@ -1091,6 +1441,9 @@ class TerraMeshCorridorEditTool(QgsMapTool):
 
     geometryChanged = pyqtSignal()
     widthWheelChanged = pyqtSignal(float)
+    extendModeChanged = pyqtSignal(str)
+    splitModeChanged = pyqtSignal(bool)
+    splitRequested = pyqtSignal(object, object, float)
     reselectRequested = pyqtSignal(object)
     cancelRequested = pyqtSignal()
     toolDeactivated = pyqtSignal()
@@ -1109,6 +1462,8 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         self._width_max = 250.0
         self._width_step = 0.5
         self._sample_gap_m = 12.0
+        self._grid_density_m = 10.0
+        self._grid_rotation_deg = 0.0
         self._show_width_band = True
         self._show_rungs = True
         self._use_snapping = True
@@ -1118,6 +1473,11 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         self._dirty = False
         self._drag_idx = None
         self._selected_idx = None
+        self._extend_end = None  # None | 'start' | 'end'
+        self._extend_hover_pt = None
+        self._hover_plus_end = None
+        self._split_mode = False
+        self._split_preview = None
         self._is_active = False
         self._wheel_filter = _AltWheelEventFilter(self)
 
@@ -1129,6 +1489,15 @@ class TerraMeshCorridorEditTool(QgsMapTool):
 
         self._line_rb = QgsRubberBand(canvas, _LINE_GEOM)
         self._line_rb.setWidth(2)
+
+        self._grid_axes_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._grid_axes_rb.setWidth(1)
+        self._grid_axes_rb.setLineStyle(_DOT_LINE)
+
+        self._grid_pts_rb = QgsRubberBand(canvas, _POINT_GEOM)
+        self._grid_pts_rb.setIcon(_ICON_CIRCLE)
+        self._grid_pts_rb.setIconSize(6)
+        self._grid_pts_rb.setWidth(2)
 
         self._mid_rb = QgsRubberBand(canvas, _POINT_GEOM)
         self._mid_rb.setIconSize(8)
@@ -1142,7 +1511,79 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         self._active_v_rb.setIconSize(14)
         self._active_v_rb.setColor(QColor('#10B981'))
 
+        # Crisp '+' continue-drawing handles placed just outside each corridor end cap
+        self._plus_badge_rb = QgsRubberBand(canvas, _POLY_GEOM)
+        self._plus_badge_rb.setWidth(2)
+        p_fill = QColor('#10B981')
+        p_fill.setAlpha(235)
+        self._plus_badge_rb.setFillColor(p_fill)
+        self._plus_badge_rb.setStrokeColor(QColor('#FFFFFF'))
+
+        self._plus_hover_badge_rb = QgsRubberBand(canvas, _POLY_GEOM)
+        self._plus_hover_badge_rb.setWidth(2)
+        ph_fill = QColor('#059669')
+        ph_fill.setAlpha(250)
+        self._plus_hover_badge_rb.setFillColor(ph_fill)
+        self._plus_hover_badge_rb.setStrokeColor(QColor('#FEF08A'))
+
+        self._plus_cross_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._plus_cross_rb.setWidth(2)
+        self._plus_cross_rb.setColor(QColor('#FFFFFF'))
+
+        # Split-corridor perpendicular jig-cut line + trimmed-back end cap indicators
+        self._split_cut_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._split_cut_rb.setWidth(3)
+        self._split_cut_rb.setLineStyle(_DASH_LINE)
+        self._split_cut_rb.setColor(QColor('#EF4444'))
+
+        self._split_caps_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._split_caps_rb.setWidth(3)
+        self._split_caps_rb.setColor(QColor('#FBBF24'))
+
+        self._extents_connected = False
+        try:
+            self.canvas.extentsChanged.connect(self._on_canvas_extents_changed)
+            self._extents_connected = True
+        except Exception:
+            pass
+
         self._apply_colors()
+
+    def _on_canvas_extents_changed(self):
+        if self._is_active and not self._is_polygon and len(self._layer_points) >= 2:
+            self._refresh_rubberbands()
+
+    def is_extending(self) -> bool:
+        return self._extend_end is not None
+
+    def extend_end(self) -> str:
+        return str(self._extend_end or '')
+
+    def extending_end(self) -> str:
+        return self.extend_end()
+
+    def is_splitting(self) -> bool:
+        return bool(self._split_mode)
+
+    def set_split_mode(self, enabled: bool):
+        want = bool(enabled) and (not self._is_polygon) and len(self._layer_points) >= 2
+        if want and self._extend_end is not None:
+            self._exit_extend_mode()
+        if want == self._split_mode and not want:
+            return
+        self._split_mode = want
+        self._split_preview = None
+        self.setCursor(_CROSS_CURSOR)
+        self._refresh_rubberbands()
+        self.splitModeChanged.emit(self._split_mode)
+
+    def _exit_extend_mode(self):
+        if self._extend_end is not None:
+            self._extend_end = None
+            self._extend_hover_pt = None
+            self.setCursor(_CROSS_CURSOR)
+            self._refresh_rubberbands()
+            self.extendModeChanged.emit('')
 
     def load_feature(
         self,
@@ -1159,6 +1600,8 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         width_step: float = 0.5,
         width_min: float = 0.5,
         width_max: float = 250.0,
+        grid_density_m: float = 10.0,
+        grid_rotation_deg: float = 0.0,
     ) -> bool:
         if layer is None or geom is None or geom.isNull() or geom.isEmpty():
             return False
@@ -1189,6 +1632,8 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         self._width_step = max(0.1, float(width_step))
         self._width_m = max(self._width_min, min(self._width_max, float(width_m)))
         self._sample_gap_m = max(0.5, float(sample_gap_m))
+        self._grid_density_m = max(0.5, float(grid_density_m))
+        self._grid_rotation_deg = float(grid_rotation_deg) % 180.0
         self._show_width_band = bool(show_width_band)
         self._show_rungs = bool(show_rungs)
         self._use_snapping = bool(use_snapping)
@@ -1198,6 +1643,11 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         self._dirty = False
         self._drag_idx = None
         self._selected_idx = None
+        self._extend_end = None
+        self._extend_hover_pt = None
+        self._hover_plus_end = None
+        self._split_mode = False
+        self._split_preview = None
         self._apply_colors()
         self._refresh_rubberbands()
         return True
@@ -1210,6 +1660,8 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         show_width_band: bool = None,
         show_rungs: bool = None,
         use_snapping: bool = None,
+        grid_density_m: float = None,
+        grid_rotation_deg: float = None,
     ):
         if corridor_type is not None:
             self._corridor_type = corridor_type
@@ -1217,6 +1669,10 @@ class TerraMeshCorridorEditTool(QgsMapTool):
             self._width_m = max(self._width_min, min(self._width_max, float(width_m)))
         if sample_gap_m is not None:
             self._sample_gap_m = max(0.5, float(sample_gap_m))
+        if grid_density_m is not None:
+            self._grid_density_m = max(0.5, float(grid_density_m))
+        if grid_rotation_deg is not None:
+            self._grid_rotation_deg = float(grid_rotation_deg) % 180.0
         if show_width_band is not None:
             self._show_width_band = bool(show_width_band)
         if show_rungs is not None:
@@ -1234,18 +1690,29 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         stroke_col.setAlpha(245)
         rung_col = QColor(accent_hex)
         rung_col.setAlpha(155)
+        grid_line_col = QColor(accent_hex)
+        grid_line_col.setAlpha(170)
         self._fill_rb.setFillColor(fill_col)
         self._fill_rb.setStrokeColor(stroke_col)
         self._line_rb.setColor(stroke_col)
         self._rung_rb.setColor(rung_col)
+        self._grid_axes_rb.setColor(grid_line_col)
+        self._grid_pts_rb.setColor(stroke_col)
 
     def _clear_rubberbands(self):
         self._fill_rb.reset(_POLY_GEOM)
         self._rung_rb.reset(_LINE_GEOM)
         self._line_rb.reset(_LINE_GEOM)
+        self._grid_axes_rb.reset(_LINE_GEOM)
+        self._grid_pts_rb.reset(_POINT_GEOM)
         self._mid_rb.reset(_POINT_GEOM)
         self._vertex_rb.reset(_POINT_GEOM)
         self._active_v_rb.reset(_POINT_GEOM)
+        self._plus_badge_rb.reset(_POLY_GEOM)
+        self._plus_hover_badge_rb.reset(_POLY_GEOM)
+        self._plus_cross_rb.reset(_LINE_GEOM)
+        self._split_cut_rb.reset(_LINE_GEOM)
+        self._split_caps_rb.reset(_LINE_GEOM)
 
     def reset_state(self):
         self._layer = None
@@ -1255,12 +1722,37 @@ class TerraMeshCorridorEditTool(QgsMapTool):
         self._dirty = False
         self._drag_idx = None
         self._selected_idx = None
+        self._extend_end = None
+        self._extend_hover_pt = None
+        self._hover_plus_end = None
+        self._split_mode = False
+        self._split_preview = None
         self._clear_rubberbands()
 
     def cleanup(self):
         self._wheel_filter.uninstall()
+        if self._extents_connected:
+            try:
+                self.canvas.extentsChanged.disconnect(self._on_canvas_extents_changed)
+            except Exception:
+                pass
+            self._extents_connected = False
         self._clear_rubberbands()
-        for rb in (self._fill_rb, self._rung_rb, self._line_rb, self._mid_rb, self._vertex_rb, self._active_v_rb):
+        for rb in (
+            self._fill_rb,
+            self._rung_rb,
+            self._line_rb,
+            self._grid_axes_rb,
+            self._grid_pts_rb,
+            self._mid_rb,
+            self._vertex_rb,
+            self._active_v_rb,
+            self._plus_badge_rb,
+            self._plus_hover_badge_rb,
+            self._plus_cross_rb,
+            self._split_cut_rb,
+            self._split_caps_rb,
+        ):
             try:
                 self.canvas.scene().removeItem(rb)
             except Exception:
@@ -1388,11 +1880,53 @@ class TerraMeshCorridorEditTool(QgsMapTool):
             mids.append(QgsPointXY(0.5 * (a.x() + b.x()), 0.5 * (a.y() + b.y())))
         return mids
 
+    def _plus_handle_canvas_positions(self) -> dict:
+        """
+        Return {'start': QgsPointXY, 'end': QgsPointXY} in CANVAS CRS positioned just
+        outside the start and end caps of the corridor along their outward tangents.
+        """
+        if self._is_polygon or len(self._layer_points) < 2 or self._extend_end is not None or self._split_mode:
+            return {}
+        mupp = max(1e-6, float(self.canvas.mapUnitsPerPixel()))
+        offset_c = max(mupp * 26.0, float(self._width_m) * 0.25)
+        out = {}
+
+        def _cap_out_pt(p_end, p_prev):
+            ce = self._layer_pt_to_canvas(p_end)
+            cp = self._layer_pt_to_canvas(p_prev)
+            dx = float(ce.x()) - float(cp.x())
+            dy = float(ce.y()) - float(cp.y())
+            dl = math.hypot(dx, dy)
+            if dl <= 1e-9:
+                return None
+            return QgsPointXY(float(ce.x()) + (dx / dl) * offset_c, float(ce.y()) + (dy / dl) * offset_c)
+
+        p_start = _cap_out_pt(self._layer_points[0], self._layer_points[1])
+        p_end = _cap_out_pt(self._layer_points[-1], self._layer_points[-2])
+        if p_start is not None:
+            out['start'] = p_start
+        if p_end is not None:
+            out['end'] = p_end
+        return out
+
     def _hit_test(self, event) -> tuple:
         if not self._layer_points:
             return None, None
         ev_pos = event.pos()
         m2p = self.canvas.getCoordinateTransform()
+
+        # Check '+' end-extend handles first so clicking just outside the cap is effortless
+        plus_map = self._plus_handle_canvas_positions()
+        best_p = None
+        best_pd = 16.0
+        for end_key, cpt in plus_map.items():
+            scr = m2p.transform(cpt)
+            d = math.hypot(scr.x() - ev_pos.x(), scr.y() - ev_pos.y())
+            if d <= best_pd:
+                best_pd = d
+                best_p = end_key
+        if best_p is not None:
+            return 'plus', best_p
 
         best_v = None
         best_vd = 15.0
@@ -1428,34 +1962,134 @@ class TerraMeshCorridorEditTool(QgsMapTool):
                 ring = list(pts) + [pts[0]]
                 self._fill_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPolygonXY([ring])), None)
                 self._line_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPolylineXY(ring)), None)
+                grid_pts, grid_lines = _compute_polygon_corner_grid_indicator(
+                    [(p.x(), p.y()) for p in pts],
+                    self._grid_density_m,
+                    self._grid_rotation_deg,
+                )
+                if grid_lines:
+                    self._grid_axes_rb.setToGeometry(
+                        self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY(grid_lines)), None
+                    )
+                if grid_pts:
+                    self._grid_pts_rb.setToGeometry(
+                        self._geom_to_canvas(QgsGeometry.fromMultiPointXY(grid_pts)), None
+                    )
         else:
-            self._line_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPolylineXY(pts)), None)
-            if self._show_width_band:
-                raw_xy = [(p.x(), p.y()) for p in pts]
-                ring, rungs = _build_corridor_ribbon_and_rungs(raw_xy, self._width_m, self._sample_gap_m)
-                if len(ring) >= 4:
-                    self._fill_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPolygonXY([ring])), None)
-                if self._show_rungs and rungs and len(rungs) <= 250:
-                    self._rung_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY(rungs)), None)
+            if self._split_mode and self._split_preview is not None:
+                sp = self._split_preview
+                pts_a = sp['pts_a']
+                pts_b = sp['pts_b']
+                self._line_rb.setToGeometry(
+                    self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY([pts_a, pts_b])), None
+                )
+                if self._show_width_band:
+                    ring_a, rungs_a = _build_corridor_ribbon_and_rungs(
+                        [(p.x(), p.y()) for p in pts_a], self._width_m, self._sample_gap_m
+                    )
+                    ring_b, rungs_b = _build_corridor_ribbon_and_rungs(
+                        [(p.x(), p.y()) for p in pts_b], self._width_m, self._sample_gap_m
+                    )
+                    polys_ab = []
+                    if len(ring_a) >= 4:
+                        polys_ab.append([ring_a])
+                    if len(ring_b) >= 4:
+                        polys_ab.append([ring_b])
+                    if polys_ab:
+                        self._fill_rb.setToGeometry(
+                            self._geom_to_canvas(QgsGeometry.fromMultiPolygonXY(polys_ab)), None
+                        )
+                    all_rungs = (rungs_a or []) + (rungs_b or [])
+                    if self._show_rungs and all_rungs and len(all_rungs) <= 250:
+                        self._rung_rb.setToGeometry(
+                            self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY(all_rungs)), None
+                        )
+                self._split_cut_rb.setToGeometry(
+                    self._geom_to_canvas(QgsGeometry.fromPolylineXY(sp['cut_line'])), None
+                )
+                self._split_caps_rb.setToGeometry(
+                    self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY([sp['cap_a'], sp['cap_b']])), None
+                )
+            else:
+                preview_pts = list(pts)
+                if self._extend_end is not None and self._extend_hover_pt is not None:
+                    if self._extend_end == 'start':
+                        if preview_pts[0].distance(self._extend_hover_pt) > 1e-6:
+                            preview_pts = [self._extend_hover_pt] + preview_pts
+                    else:
+                        if preview_pts[-1].distance(self._extend_hover_pt) > 1e-6:
+                            preview_pts = preview_pts + [self._extend_hover_pt]
+
+                self._line_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPolylineXY(preview_pts)), None)
+                if self._show_width_band:
+                    raw_xy = [(p.x(), p.y()) for p in preview_pts]
+                    ring, rungs = _build_corridor_ribbon_and_rungs(raw_xy, self._width_m, self._sample_gap_m)
+                    if len(ring) >= 4:
+                        self._fill_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPolygonXY([ring])), None)
+                    if self._show_rungs and rungs and len(rungs) <= 250:
+                        self._rung_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromMultiPolylineXY(rungs)), None)
+
+            # Render crisp '+' handles just outside start & end caps when not actively extending or splitting
+            plus_map = self._plus_handle_canvas_positions()
+            if plus_map:
+                mupp = max(1e-6, float(self.canvas.mapUnitsPerPixel()))
+                badge_polys = []
+                hover_polys = []
+                cross_lines = []
+                for end_key, cpt in plus_map.items():
+                    is_hov = (end_key == self._hover_plus_end)
+                    rad_c = mupp * (11.5 if is_hov else 9.5)
+                    arm_c = mupp * (5.5 if is_hov else 4.5)
+                    cx_p, cy_p = float(cpt.x()), float(cpt.y())
+                    n_circ = 16
+                    circ = [
+                        QgsPointXY(
+                            cx_p + rad_c * math.cos(2.0 * math.pi * k / float(n_circ)),
+                            cy_p + rad_c * math.sin(2.0 * math.pi * k / float(n_circ)),
+                        )
+                        for k in range(n_circ + 1)
+                    ]
+                    if is_hov:
+                        hover_polys.append([circ])
+                    else:
+                        badge_polys.append([circ])
+                    cross_lines.append([QgsPointXY(cx_p - arm_c, cy_p), QgsPointXY(cx_p + arm_c, cy_p)])
+                    cross_lines.append([QgsPointXY(cx_p, cy_p - arm_c), QgsPointXY(cx_p, cy_p + arm_c)])
+                if badge_polys:
+                    self._plus_badge_rb.setToGeometry(QgsGeometry.fromMultiPolygonXY(badge_polys), None)
+                if hover_polys:
+                    self._plus_hover_badge_rb.setToGeometry(QgsGeometry.fromMultiPolygonXY(hover_polys), None)
+                if cross_lines:
+                    self._plus_cross_rb.setToGeometry(QgsGeometry.fromMultiPolylineXY(cross_lines), None)
 
         mids = self._segment_midpoints()
-        if mids:
+        if mids and self._extend_end is None and not self._split_mode:
             self._mid_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromMultiPointXY(mids)), None)
-        self._vertex_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromMultiPointXY(list(pts))), None)
-        hi = self._drag_idx if self._drag_idx is not None else self._selected_idx
-        if hi is not None and 0 <= hi < len(pts):
-            self._active_v_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(pts[hi])), None)
+        if not self._split_mode:
+            self._vertex_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromMultiPointXY(list(pts))), None)
+            hi = self._drag_idx if self._drag_idx is not None else self._selected_idx
+            if self._extend_end is not None:
+                hi = 0 if self._extend_end == 'start' else (len(pts) - 1)
+            if hi is not None and 0 <= hi < len(pts):
+                self._active_v_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(pts[hi])), None)
 
     def activate(self):
         super().activate()
         self._is_active = True
         self._wheel_filter.install(self.canvas)
+        if self._layer_points:
+            self._refresh_rubberbands()
 
     def deactivate(self):
         was_active = self._is_active
         self._is_active = False
         self._wheel_filter.uninstall()
         self._drag_idx = None
+        self._extend_end = None
+        self._extend_hover_pt = None
+        self._hover_plus_end = None
+        self._split_mode = False
+        self._split_preview = None
         self._clear_rubberbands()
         super().deactivate()
         if was_active:
@@ -1463,9 +2097,68 @@ class TerraMeshCorridorEditTool(QgsMapTool):
 
     def canvasPressEvent(self, event):
         btn = event.button()
+
+        # Active Split Corridor jig-cut mode
+        if self._split_mode:
+            if btn == _LEFT_BTN:
+                pt = self._event_to_layer_point(event, allow_snap=False)
+                raw_xy = [(p.x(), p.y()) for p in self._layer_points]
+                sp = _compute_corridor_split_jig(raw_xy, pt.x(), pt.y(), self._width_m)
+                mupp = max(1e-6, float(self.canvas.mapUnitsPerPixel()))
+                max_hit = max(mupp * 28.0, float(self._width_m) * 1.15)
+                if sp is not None and sp['dist_to_cl'] <= max_hit:
+                    pts_a = sp['pts_a']
+                    pts_b = sp['pts_b']
+                    trim_m = sp['trim_m']
+                    self._split_mode = False
+                    self._split_preview = None
+                    self.setCursor(_CROSS_CURSOR)
+                    self.splitModeChanged.emit(False)
+                    self.splitRequested.emit(pts_a, pts_b, trim_m)
+                return
+            if btn == _RIGHT_BTN:
+                self.set_split_mode(False)
+                return
+            return
+
+        # Active '+' continue-drawing mode
+        if self._extend_end is not None:
+            if btn == _LEFT_BTN:
+                allow_snap = not bool(event.modifiers() & _SHIFT_MOD)
+                pt = self._event_to_layer_point(event, allow_snap=allow_snap)
+                ref_pt = self._layer_points[0] if self._extend_end == 'start' else self._layer_points[-1]
+                tol = max(1e-6, self.canvas.mapUnitsPerPixel() * 1.5)
+                if ref_pt.distance(pt) < tol * 0.25:
+                    return
+                self._push_undo()
+                if self._extend_end == 'start':
+                    self._layer_points.insert(0, pt)
+                    self._selected_idx = 0
+                else:
+                    self._layer_points.append(pt)
+                    self._selected_idx = len(self._layer_points) - 1
+                self._extend_hover_pt = pt
+                self._dirty = True
+                self._refresh_rubberbands()
+                self.geometryChanged.emit()
+                return
+            if btn == _RIGHT_BTN:
+                self._exit_extend_mode()
+                return
+            return
+
         kind, idx = self._hit_test(event)
 
         if btn == _LEFT_BTN:
+            if kind == 'plus':
+                self._extend_end = str(idx)
+                self._hover_plus_end = None
+                self._selected_idx = 0 if self._extend_end == 'start' else (len(self._layer_points) - 1)
+                self._extend_hover_pt = self._event_to_layer_point(event, allow_snap=True)
+                self.setCursor(_CROSS_CURSOR)
+                self._refresh_rubberbands()
+                self.extendModeChanged.emit(self._extend_end)
+                return
             if kind == 'vertex':
                 self._push_undo()
                 self._drag_idx = idx
@@ -1509,6 +2202,26 @@ class TerraMeshCorridorEditTool(QgsMapTool):
                 self.delete_vertex(idx)
 
     def canvasMoveEvent(self, event):
+        if self._split_mode:
+            pt = self._event_to_layer_point(event, allow_snap=False)
+            raw_xy = [(p.x(), p.y()) for p in self._layer_points]
+            sp = _compute_corridor_split_jig(raw_xy, pt.x(), pt.y(), self._width_m)
+            mupp = max(1e-6, float(self.canvas.mapUnitsPerPixel()))
+            max_hit = max(mupp * 28.0, float(self._width_m) * 1.15)
+            if sp is not None and sp['dist_to_cl'] <= max_hit:
+                self._split_preview = sp
+                self.setCursor(_POINTING_CURSOR)
+            else:
+                self._split_preview = None
+                self.setCursor(_CROSS_CURSOR)
+            self._refresh_rubberbands()
+            return
+        if self._extend_end is not None:
+            allow_snap = not bool(event.modifiers() & _SHIFT_MOD)
+            self._extend_hover_pt = self._event_to_layer_point(event, allow_snap=allow_snap)
+            self.setCursor(_CROSS_CURSOR)
+            self._refresh_rubberbands()
+            return
         if self._drag_idx is not None and 0 <= self._drag_idx < len(self._layer_points):
             allow_snap = not bool(event.modifiers() & _SHIFT_MOD)
             pt = self._event_to_layer_point(event, allow_snap=allow_snap)
@@ -1516,8 +2229,17 @@ class TerraMeshCorridorEditTool(QgsMapTool):
             self._dirty = True
             self._refresh_rubberbands()
             return
-        kind, _idx = self._hit_test(event)
-        self.setCursor(_OPEN_HAND_CURSOR if kind is not None else _CROSS_CURSOR)
+        kind, idx = self._hit_test(event)
+        prev_hov = self._hover_plus_end
+        self._hover_plus_end = str(idx) if kind == 'plus' else None
+        if self._hover_plus_end != prev_hov:
+            self._refresh_rubberbands()
+        if kind == 'plus':
+            self.setCursor(_POINTING_CURSOR)
+        elif kind is not None:
+            self.setCursor(_OPEN_HAND_CURSOR)
+        else:
+            self.setCursor(_CROSS_CURSOR)
 
     def canvasReleaseEvent(self, event):
         if self._drag_idx is not None:
@@ -1527,7 +2249,8 @@ class TerraMeshCorridorEditTool(QgsMapTool):
             self.geometryChanged.emit()
 
     def canvasDoubleClickEvent(self, event):
-        pass
+        if event.button() == _LEFT_BTN and self._extend_end is not None:
+            self._exit_extend_mode()
 
     def _try_handle_alt_wheel(self, event) -> bool:
         if self._is_polygon or not _is_alt_modifier_active(event):
@@ -1558,6 +2281,22 @@ class TerraMeshCorridorEditTool(QgsMapTool):
 
     def keyPressEvent(self, event):
         key = event.key()
+        if self._split_mode:
+            if key == _KEY_ESC:
+                self.set_split_mode(False)
+                return
+            return
+        if self._extend_end is not None:
+            if key in (_KEY_ESC, _KEY_RETURN, _KEY_ENTER):
+                self._exit_extend_mode()
+                return
+            if key in (_KEY_DELETE, _KEY_BACKSPACE):
+                self.undo_last_edit()
+                return
+            if key == _KEY_Z and bool(event.modifiers() & _CTRL_MOD):
+                self.undo_last_edit()
+                return
+            return
         if key == _KEY_ESC:
             self.cancelRequested.emit()
         elif key in (_KEY_DELETE, _KEY_BACKSPACE) and self._selected_idx is not None:
@@ -1937,6 +2676,9 @@ def _extract_resolved_network_features(
             raw_t = max(0.0, _sflt(feat, names, 'taper_length_m', 12.0))
             ts_v = max(0.0, float(meta['taper_start_m'])) if 'taper_start_m' in meta else raw_t
             te_v = max(0.0, float(meta['taper_end_m'])) if 'taper_end_m' in meta else raw_t
+            ew_v = max(0.5, _sflt(feat, names, 'extra_width_m', 3.5))
+            ws_v = max(0.5, float(meta['width_start_m'])) if 'width_start_m' in meta else ew_v
+            we_v = max(0.5, float(meta['width_end_m'])) if 'width_end_m' in meta else ew_v
             raw_items.append({
                 'item_kind': 'layby',
                 'fid': fid,
@@ -1956,7 +2698,9 @@ def _extract_resolved_network_features(
                 'bay_end_pt': _xf_pt(be_r[0], be_r[1]) if (isinstance(be_r, (list, tuple)) and len(be_r) >= 2) else None,
                 'bay_side_pt': _xf_pt(bside_r[0], bside_r[1]) if (isinstance(bside_r, (list, tuple)) and len(bside_r) >= 2) else None,
                 'interior_pt': in_pt,
-                'extra_width_m': max(0.5, _sflt(feat, names, 'extra_width_m', 3.5)),
+                'extra_width_m': 0.5 * (ws_v + we_v),
+                'width_start_m': ws_v,
+                'width_end_m': we_v,
                 'taper_start_m': ts_v,
                 'taper_end_m': te_v,
             })
@@ -1971,6 +2715,7 @@ def _extract_resolved_network_features(
                 'depends_on_fids': meta.get('depends_on_fids') or [],
                 'junction_kind': 'slip_lane' if j_kind == 'slip_lane' else 'junction',
                 'corridor_type': c_type,
+                'host_corridor_type': str(meta.get('host_corridor_type', c_type)).strip().lower(),
                 'kerb_mode': bool(meta.get('kerb_mode', False)),
                 'host_kind': str(meta.get('host_kind', 'corridor')),
                 'host_id': meta.get('host_id') or meta.get('main_id'),
@@ -2051,7 +2796,7 @@ def _extract_resolved_network_features(
                 if ref_b is None:
                     ref_b = (ebx, eby)
                 if ref_side is None:
-                    emx, emy, etx, ety, _cx, _cy, _hw = _composite_width_and_edge_at_station(
+                    emx, emy, _cx, _cy, etx, ety, _hw = _composite_width_and_edge_at_station(
                         p0_pts, 0.5 * (it['s_bay_start'] + it['s_bay_end']), pw, sgn
                     )
                     ref_side = (emx + sgn * (-ety) * 1.5, emy + sgn * etx * 1.5)
@@ -2064,16 +2809,20 @@ def _extract_resolved_network_features(
             sa = float(project_point_onto_polyline(e_pts, ref_a[0], ref_a[1])['station']) if ref_a is not None else it['s_bay_start']
             sb = float(project_point_onto_polyline(e_pts, ref_b[0], ref_b[1])['station']) if ref_b is not None else it['s_bay_end']
             ts_v, te_v = it['taper_start_m'], it['taper_end_m']
+            ws_v, we_v = it['width_start_m'], it['width_end_m']
             if sa > sb:
                 sa, sb = sb, sa
                 ts_v, te_v = te_v, ts_v
+                ws_v, we_v = we_v, ws_v
             lb_sol = build_layby_footprint_on_kerb(
                 kerb_chain=k_ch,
                 s_bay_start=sa,
                 s_bay_end=sb,
-                extra_width_m=it['extra_width_m'],
+                extra_width_m=0.5 * (ws_v + we_v),
                 taper_start_m=ts_v,
                 taper_end_m=te_v,
+                width_start_m=ws_v,
+                width_end_m=we_v,
             )
             if not lb_sol or not lb_sol.get('outer_boundary_pts'):
                 continue
@@ -2121,13 +2870,18 @@ def _extract_resolved_network_features(
                     or layby_by_id.get(it.get('host_id'))
                     or junc_by_id.get(it.get('host_id'))
                 )
+            host_ct = (
+                str(h_elem.get('corridor_type')).strip().lower()
+                if (h_elem is not None and h_elem.get('corridor_type'))
+                else str(it.get('host_corridor_type', ct)).strip().lower()
+            )
             excl_c = {br_c['id']} if br_c is not None else ({it['branch_id']} if it.get('branch_id') else set())
             k_chains = build_kerb_boundary_graph(
                 work_corrs,
                 work_links,
                 solved_junctions,
                 solved_laybys,
-                corridor_type=ct,
+                corridor_type=host_ct,
                 include_laybys=True,
                 exclude_corridor_ids=excl_c,
             )
@@ -2139,7 +2893,7 @@ def _extract_resolved_network_features(
             k_ch = (
                 select_kerb_chain_for_host_and_branch(k_chains, h_elem, br_stub, it['branch_end'], preferred_pt=pref_pt)
                 if h_elem is not None
-                else (select_nearest_kerb_chain_for_point(k_chains, pref_pt[0], pref_pt[1], corridor_type=ct)[0] if pref_pt is not None else {})
+                else (select_nearest_kerb_chain_for_point(k_chains, pref_pt[0], pref_pt[1], corridor_type=host_ct)[0] if pref_pt is not None else {})
             )
             if not k_ch or len(k_ch.get('edge_pts') or []) < 2:
                 continue
@@ -2161,7 +2915,9 @@ def _extract_resolved_network_features(
             )
             if not j_sol or not j_sol.get('polygon_ring'):
                 continue
-            _apply_kerb_openings(k_ch['members'], j_sol['host_s_lo'], j_sol['host_s_hi'])
+            # Preserve closed road kerb boundary for cross-type junctions (e.g. footpath onto road)
+            if host_ct == ct:
+                _apply_kerb_openings(k_ch['members'], j_sol['host_s_lo'], j_sol['host_s_hi'])
             if br_c is not None:
                 req_clip = max(0.0, float(j_sol.get('branch_clip_dist', 0.0)))
                 b_tot = polyline_length(br_c['pts'])
@@ -2602,20 +3358,22 @@ class TerraMeshRoundaboutTool(QgsMapTool):
 
 class TerraMeshLaybyTool(QgsMapTool):
     """
-    Interactive Parent-Snapping Layby / Passing Bay Jig with 5 live drag handles:
-      1. Click 1 & Click 2 along either side of an existing corridor / bend / taper chain
+    Interactive Parent-Snapping Layby / Passing Bay Jig with 7 live drag handles:
+      1. Click 1 & Click 2 along either side of an existing corridor / bend / taper / junction kerb
          to establish the main layby span and enter live Sculpting mode.
-      2. Drag any of the 5 interactive handles (both on new placement & when editing existing laybys):
+      2. Drag any of the 7 interactive handles (both on new placement & when editing existing laybys):
            - Green Circle  (●) : Start of main layby along parent alignment
            - Pink Circle   (●) : End of main layby along parent alignment
            - Lime Diamond  (◆) : Start taper length along road edge (drag near 0 m -> square cap end)
            - Rose Diamond  (◆) : End taper length along road edge (drag near 0 m -> square cap end)
-           - Teal Box      (■) : Main layby width outward from road edge
+           - Sky Box       (■) : Independent Start main layby width outward from road edge
+           - Violet Box    (■) : Independent End main layby width outward from road edge
+           - Teal Box      (■) : Centre main layby width (shifts BOTH start & end widths together!)
       3. Two-way live sync with the Attributes Palette; commit via Commit / Save button, Enter, or Right-Click.
     """
 
     stateChanged = pyqtSignal()
-    paramsDragged = pyqtSignal(float, float, float, float)
+    paramsDragged = pyqtSignal(float, float, float, float, float, float)
     commitRequested = pyqtSignal()
     cancelRequested = pyqtSignal()
     toolDeactivated = pyqtSignal()
@@ -2637,6 +3395,9 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._s_end = None
         self._side_sign = 1.0
         self._extra_width_m = 3.5
+        self._width_start_m = 3.5
+        self._width_end_m = 3.5
+        self._drag_center_width_start = None
         self._taper_start_m = 12.0
         self._taper_end_m = 12.0
         self._corridor_type = 'road'
@@ -2664,6 +3425,14 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._guide_w_rb.setWidth(2)
         self._guide_w_rb.setColor(QColor('#14B8A6'))
 
+        self._guide_ws_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._guide_ws_rb.setWidth(2)
+        self._guide_ws_rb.setColor(QColor('#0EA5E9'))
+
+        self._guide_we_rb = QgsRubberBand(canvas, _LINE_GEOM)
+        self._guide_we_rb.setWidth(2)
+        self._guide_we_rb.setColor(QColor('#A855F7'))
+
         def _apply_icon(rb, *icon_names):
             icon_enum = getattr(QgsRubberBand, 'IconType', QgsRubberBand)
             for icon_name in icon_names:
@@ -2690,7 +3459,7 @@ class TerraMeshLaybyTool(QgsMapTool):
                 rb.setWidth(4)
                 rb.setColor(QColor(fill_hex))
 
-        # Main bay start/end corner handles
+        # Main bay start/end station handles (midway across start/end transverse edge)
         self._handle_start_rb = QgsRubberBand(canvas, _POINT_GEOM)
         self._handle_start_rb.setIconSize(14)
         self._handle_start_rb.setWidth(3)
@@ -2710,7 +3479,13 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._handle_te_rb = QgsRubberBand(canvas, _POINT_GEOM)
         _style_bold_grip(self._handle_te_rb, '#FB7185', 15, 'ICON_FULL_DIAMOND', 'ICON_DIAMOND')
 
-        # Layby main width box handle (Teal)
+        # Layby width box handles (Sky = Start Width, Violet = End Width, Teal = Centre Width acting on both)
+        self._handle_ws_rb = QgsRubberBand(canvas, _POINT_GEOM)
+        _style_bold_grip(self._handle_ws_rb, '#0EA5E9', 15, 'ICON_FULL_BOX', 'ICON_BOX')
+
+        self._handle_we_rb = QgsRubberBand(canvas, _POINT_GEOM)
+        _style_bold_grip(self._handle_we_rb, '#A855F7', 15, 'ICON_FULL_BOX', 'ICON_BOX')
+
         self._handle_w_rb = QgsRubberBand(canvas, _POINT_GEOM)
         _style_bold_grip(self._handle_w_rb, '#14B8A6', 15, 'ICON_FULL_BOX', 'ICON_BOX')
 
@@ -2758,6 +3533,8 @@ class TerraMeshLaybyTool(QgsMapTool):
         taper_length_m=12.0,
         taper_start_m=None,
         taper_end_m=None,
+        width_start_m=None,
+        width_end_m=None,
     ):
         self._layer = layer
         self._editing_fid = None
@@ -2768,7 +3545,12 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._s_start = None
         self._s_end = None
         self._side_sign = 1.0
-        self._extra_width_m = max(0.5, float(extra_width_m))
+        ws = max(0.5, min(40.0, float(width_start_m if width_start_m is not None else extra_width_m)))
+        we = max(0.5, min(40.0, float(width_end_m if width_end_m is not None else extra_width_m)))
+        self._width_start_m = round(ws, 1)
+        self._width_end_m = round(we, 1)
+        self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
+        self._drag_center_width_start = None
         ts = float(taper_start_m) if taper_start_m is not None else float(taper_length_m)
         te = float(taper_end_m) if taper_end_m is not None else float(taper_length_m)
         self._taper_start_m = 0.0 if ts < 0.25 else max(0.0, ts)
@@ -2792,6 +3574,8 @@ class TerraMeshLaybyTool(QgsMapTool):
         taper_length_m=12.0,
         taper_start_m=None,
         taper_end_m=None,
+        width_start_m=None,
+        width_end_m=None,
         corridor_type='road',
         interior_pt=None,
         editing_fid=None,
@@ -2802,13 +3586,18 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._rebuild_network_kerbs(layer, corridor_layer, type_field, width_field, exclude_fids=excl_fids)
         meta = dict(meta or {})
         self._corridor_type = str(corridor_type or 'road').strip().lower()
-        self._extra_width_m = max(0.5, float(extra_width_m))
+        ws = float(width_start_m) if width_start_m is not None else float(meta.get('width_start_m', extra_width_m))
+        we = float(width_end_m) if width_end_m is not None else float(meta.get('width_end_m', extra_width_m))
+        self._width_start_m = round(max(0.5, min(40.0, ws)), 1)
+        self._width_end_m = round(max(0.5, min(40.0, we)), 1)
+        self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
+        self._drag_center_width_start = None
         ts = float(taper_start_m) if taper_start_m is not None else float(meta.get('taper_start_m', taper_length_m))
         te = float(taper_end_m) if taper_end_m is not None else float(meta.get('taper_end_m', taper_length_m))
         self._taper_start_m = 0.0 if ts < 0.25 else max(0.0, ts)
         self._taper_end_m = 0.0 if te < 0.25 else max(0.0, te)
 
-        # Primary v4.6 path: resolve directly onto live continuous kerb boundary chain (wraps around junctions!)
+        # Primary v4.6/v4.7 path: resolve directly onto live continuous kerb boundary chain (wraps around junctions!)
         ref_a = meta.get('bay_start_pt')
         ref_b = meta.get('bay_end_pt')
         ref_side = meta.get('bay_side_pt') or interior_pt
@@ -2849,6 +3638,7 @@ class TerraMeshLaybyTool(QgsMapTool):
                 if sa > sb:
                     sa, sb = sb, sa
                     self._taper_start_m, self._taper_end_m = self._taper_end_m, self._taper_start_m
+                    self._width_start_m, self._width_end_m = self._width_end_m, self._width_start_m
                 self._kerb_chain = k_ch
                 self._parent_chain = None
                 self._parent = self._parent_stub_for_kerb_chain(k_ch, 0.5 * (sa + sb))
@@ -2940,6 +3730,7 @@ class TerraMeshLaybyTool(QgsMapTool):
         if sa > sb:
             sa, sb = sb, sa
             self._taper_start_m, self._taper_end_m = self._taper_end_m, self._taper_start_m
+            self._width_start_m, self._width_end_m = self._width_end_m, self._width_start_m
         self._s_start = sa
         self._s_end = sb
         self._side_sign = 1.0 if float(meta.get('side_sign', 1.0)) >= 0.0 else -1.0
@@ -2980,9 +3771,27 @@ class TerraMeshLaybyTool(QgsMapTool):
             'pts': list(k_ch.get('center_pts') or []),
         }
 
-    def update_live_style(self, extra_width_m=None, taper_length_m=None, taper_start_m=None, taper_end_m=None):
-        if extra_width_m is not None:
-            self._extra_width_m = max(0.5, float(extra_width_m))
+    def update_live_style(
+        self,
+        extra_width_m=None,
+        taper_length_m=None,
+        taper_start_m=None,
+        taper_end_m=None,
+        width_start_m=None,
+        width_end_m=None,
+    ):
+        if width_start_m is not None or width_end_m is not None:
+            if width_start_m is not None:
+                self._width_start_m = round(max(0.5, min(40.0, float(width_start_m))), 1)
+            if width_end_m is not None:
+                self._width_end_m = round(max(0.5, min(40.0, float(width_end_m))), 1)
+            self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
+        elif extra_width_m is not None:
+            cur_mid = 0.5 * (self._width_start_m + self._width_end_m)
+            delta = float(extra_width_m) - cur_mid
+            self._width_start_m = round(max(0.5, min(40.0, self._width_start_m + delta)), 1)
+            self._width_end_m = round(max(0.5, min(40.0, self._width_end_m + delta)), 1)
+            self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
         if taper_start_m is not None:
             v = float(taper_start_m)
             self._taper_start_m = 0.0 if v < 0.25 else max(0.0, v)
@@ -3007,6 +3816,15 @@ class TerraMeshLaybyTool(QgsMapTool):
     def current_taper_end(self) -> float:
         return float(self._taper_end_m)
 
+    def current_width_start(self) -> float:
+        return float(self._width_start_m)
+
+    def current_width_end(self) -> float:
+        return float(self._width_end_m)
+
+    def current_extra_width(self) -> float:
+        return float(self._extra_width_m)
+
     def current_main_length(self) -> float:
         if self._s_start is None or self._s_end is None:
             return 0.0
@@ -3027,10 +3845,14 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._guide_ts_rb.reset(_LINE_GEOM)
         self._guide_te_rb.reset(_LINE_GEOM)
         self._guide_w_rb.reset(_LINE_GEOM)
+        self._guide_ws_rb.reset(_LINE_GEOM)
+        self._guide_we_rb.reset(_LINE_GEOM)
         self._handle_start_rb.reset(_POINT_GEOM)
         self._handle_end_rb.reset(_POINT_GEOM)
         self._handle_ts_rb.reset(_POINT_GEOM)
         self._handle_te_rb.reset(_POINT_GEOM)
+        self._handle_ws_rb.reset(_POINT_GEOM)
+        self._handle_we_rb.reset(_POINT_GEOM)
         self._handle_w_rb.reset(_POINT_GEOM)
 
     def cleanup(self):
@@ -3041,10 +3863,14 @@ class TerraMeshLaybyTool(QgsMapTool):
             self._guide_ts_rb,
             self._guide_te_rb,
             self._guide_w_rb,
+            self._guide_ws_rb,
+            self._guide_we_rb,
             self._handle_start_rb,
             self._handle_end_rb,
             self._handle_ts_rb,
             self._handle_te_rb,
+            self._handle_ws_rb,
+            self._handle_we_rb,
             self._handle_w_rb,
         ):
             try:
@@ -3145,6 +3971,7 @@ class TerraMeshLaybyTool(QgsMapTool):
         self._s_end = None
         self._phase = 'awaiting_start'
         self._dragging_handle = None
+        self._drag_center_width_start = None
         self._edit_mode = False
         self.setCursor(_CROSS_CURSOR)
         self._clear_rubberbands()
@@ -3164,6 +3991,8 @@ class TerraMeshLaybyTool(QgsMapTool):
                 taper_length_m=0.5 * (self._taper_start_m + self._taper_end_m),
                 taper_start_m=self._taper_start_m,
                 taper_end_m=self._taper_end_m,
+                width_start_m=self._width_start_m,
+                width_end_m=self._width_end_m,
             )
         if self._parent is None:
             return {}
@@ -3183,15 +4012,19 @@ class TerraMeshLaybyTool(QgsMapTool):
             parent_rhs_pts=p_rhs,
             taper_start_m=self._taper_start_m,
             taper_end_m=self._taper_end_m,
+            width_start_m=self._width_start_m,
+            width_end_m=self._width_end_m,
         )
 
     def _handle_positions(self, lb: dict = None) -> dict:
-        """Compute map-layer positions for all 5 interactive layby handles and their guides."""
+        """Compute map-layer positions for all 7 interactive layby handles and their guides."""
         if lb is None:
             lb = self._solve_current()
         if not lb:
             return {}
-        ew = lb['extra_width_m']
+        ws = float(lb.get('width_start_m', lb['extra_width_m']))
+        we = float(lb.get('width_end_m', lb['extra_width_m']))
+        ew = 0.5 * (ws + we)
         sa = lb['s_bay_start']
         sb = lb['s_bay_end']
         s_ts = lb['s_taper_start']
@@ -3202,34 +4035,38 @@ class TerraMeshLaybyTool(QgsMapTool):
             k_ch = self._kerb_chain
             st_list = lb.get('sample_stations') or []
             out_e = lb.get('outer_edge') or []
-            in_e = lb.get('inner_edge') or []
 
-            def _eval_k(st_val):
+            def _eval_k(st_val, w_loc):
                 ex, ey, _cx, _cy, etx, ety, _hw = _kerb_edge_at_station(k_ch, st_val)
                 enx, eny = -ety, etx
-                out_pt = (ex + enx * ew, ey + eny * ew)
+                out_pt = (ex + enx * w_loc, ey + eny * w_loc)
                 if st_list and len(out_e) == len(st_list):
                     best_k = min(range(len(st_list)), key=lambda idx: abs(st_list[idx] - st_val))
                     if abs(st_list[best_k] - st_val) <= 0.15:
                         out_pt = out_e[best_k]
                 return (ex, ey), out_pt, (enx, eny)
 
-            in_sa, out_sa, _n_sa = _eval_k(sa)
-            in_sb, out_sb, _n_sb = _eval_k(sb)
-            in_ts, _out_ts, _n_ts = _eval_k(s_ts)
-            in_te, _out_te, _n_te = _eval_k(s_te)
-            in_mid, _out_mid_est, n_mid = _eval_k(s_mid)
-            # Midpoint width handle along actual outer edge normal
+            in_sa, out_sa, n_sa = _eval_k(sa, ws)
+            in_sb, out_sb, n_sb = _eval_k(sb, we)
+            in_ts, _out_ts, _n_ts = _eval_k(s_ts, 0.0)
+            in_te, _out_te, _n_te = _eval_k(s_te, 0.0)
+            in_mid, _out_mid_est, n_mid = _eval_k(s_mid, ew)
             out_mid = (in_mid[0] + n_mid[0] * ew, in_mid[1] + n_mid[1] * ew)
+            mid_sa = (0.5 * (in_sa[0] + out_sa[0]), 0.5 * (in_sa[1] + out_sa[1]))
+            mid_sb = (0.5 * (in_sb[0] + out_sb[0]), 0.5 * (in_sb[1] + out_sb[1]))
             return {
-                'bay_start': out_sa,
-                'bay_end': out_sb,
+                'bay_start': mid_sa,
+                'bay_end': mid_sb,
                 'taper_start': in_ts,
                 'taper_end': in_te,
+                'width_start': out_sa,
+                'width_end': out_sb,
                 'width': out_mid,
                 'in_sa': in_sa,
                 'in_sb': in_sb,
                 'in_mid': in_mid,
+                'n_sa': n_sa,
+                'n_sb': n_sb,
                 'n_mid': n_mid,
             }
 
@@ -3238,27 +4075,33 @@ class TerraMeshLaybyTool(QgsMapTool):
             return {}
         sgn = lb['side_sign']
 
-        def _eval(st_val):
+        def _eval(st_val, w_loc):
             ex, ey, _cx, _cy, etx, ety, _hw = _composite_width_and_edge_at_station(
                 p_pts, st_val, p_w, sgn, widths=p_widths, lhs_pts=p_lhs, rhs_pts=p_rhs
             )
             enx, eny = sgn * (-ety), sgn * etx
-            return (ex, ey), (ex + enx * ew, ey + eny * ew), (enx, eny)
+            return (ex, ey), (ex + enx * w_loc, ey + eny * w_loc), (enx, eny)
 
-        in_sa, out_sa, _n_sa = _eval(sa)
-        in_sb, out_sb, _n_sb = _eval(sb)
-        in_ts, _out_ts, _n_ts = _eval(s_ts)
-        in_te, _out_te, _n_te = _eval(s_te)
-        in_mid, out_mid, n_mid = _eval(s_mid)
+        in_sa, out_sa, n_sa = _eval(sa, ws)
+        in_sb, out_sb, n_sb = _eval(sb, we)
+        in_ts, _out_ts, _n_ts = _eval(s_ts, 0.0)
+        in_te, _out_te, _n_te = _eval(s_te, 0.0)
+        in_mid, out_mid, n_mid = _eval(s_mid, ew)
+        mid_sa = (0.5 * (in_sa[0] + out_sa[0]), 0.5 * (in_sa[1] + out_sa[1]))
+        mid_sb = (0.5 * (in_sb[0] + out_sb[0]), 0.5 * (in_sb[1] + out_sb[1]))
         return {
-            'bay_start': out_sa,
-            'bay_end': out_sb,
+            'bay_start': mid_sa,
+            'bay_end': mid_sb,
             'taper_start': in_ts,
             'taper_end': in_te,
+            'width_start': out_sa,
+            'width_end': out_sb,
             'width': out_mid,
             'in_sa': in_sa,
             'in_sb': in_sb,
             'in_mid': in_mid,
+            'n_sa': n_sa,
+            'n_sb': n_sb,
             'n_mid': n_mid,
         }
 
@@ -3276,13 +4119,15 @@ class TerraMeshLaybyTool(QgsMapTool):
             return math.hypot(scr.x() - ev_pos.x(), scr.y() - ev_pos.y())
 
         candidates = [
-            (_px_dist(hp['width']), 'width'),
-            (_px_dist(hp['taper_start']), 'taper_start'),
-            (_px_dist(hp['taper_end']), 'taper_end'),
-            (_px_dist(hp['bay_start']), 'bay_start'),
-            (_px_dist(hp['bay_end']), 'bay_end'),
+            (_px_dist(hp['width_start']), 0, 'width_start'),
+            (_px_dist(hp['width_end']), 1, 'width_end'),
+            (_px_dist(hp['width']), 2, 'width'),
+            (_px_dist(hp['taper_start']), 3, 'taper_start'),
+            (_px_dist(hp['taper_end']), 4, 'taper_end'),
+            (_px_dist(hp['bay_start']), 5, 'bay_start'),
+            (_px_dist(hp['bay_end']), 6, 'bay_end'),
         ]
-        best_d, best_key = min(candidates, key=lambda item: item[0])
+        best_d, _prio, best_key = min(candidates, key=lambda item: (item[0], item[1]))
         return best_key if best_d <= 18.0 else None
 
     def build_layer_geometry_and_meta(self) -> tuple:
@@ -3294,6 +4139,14 @@ class TerraMeshLaybyTool(QgsMapTool):
         poly = QgsGeometry.fromPolygonXY([_ring_to_qgs_pts(lb['polygon_ring'])])
         out_e = lb.get('outer_edge') or []
         side_pt = out_e[len(out_e) // 2] if out_e else None
+        cap_s_mid = lb.get('cap_start_mid_pt')
+        cap_e_mid = lb.get('cap_end_mid_pt')
+        cap_s_dir = lb.get('cap_start_out_dir')
+        cap_e_dir = lb.get('cap_end_out_dir')
+        cap_s_in = lb.get('cap_start_inner_pt')
+        cap_s_out = lb.get('cap_start_outer_pt')
+        cap_e_in = lb.get('cap_end_inner_pt')
+        cap_e_out = lb.get('cap_end_outer_pt')
 
         if self._kerb_chain is not None and len(self._kerb_chain.get('edge_pts') or []) >= 2:
             k_ch = self._kerb_chain
@@ -3332,8 +4185,21 @@ class TerraMeshLaybyTool(QgsMapTool):
                 's_taper_end': lb['s_taper_end'],
                 'taper_start_m': lb['taper_start_m'],
                 'taper_end_m': lb['taper_end_m'],
+                'extra_width_m': float(lb['extra_width_m']),
+                'width_start_m': float(lb['width_start_m']),
+                'width_end_m': float(lb['width_end_m']),
                 'square_start': bool(lb.get('square_start', False)),
                 'square_end': bool(lb.get('square_end', False)),
+                'cap_start_mid_pt': [float(cap_s_mid[0]), float(cap_s_mid[1])] if cap_s_mid is not None else None,
+                'cap_end_mid_pt': [float(cap_e_mid[0]), float(cap_e_mid[1])] if cap_e_mid is not None else None,
+                'cap_start_out_dir': [float(cap_s_dir[0]), float(cap_s_dir[1])] if cap_s_dir is not None else None,
+                'cap_end_out_dir': [float(cap_e_dir[0]), float(cap_e_dir[1])] if cap_e_dir is not None else None,
+                'cap_start_inner_pt': [float(cap_s_in[0]), float(cap_s_in[1])] if cap_s_in is not None else None,
+                'cap_start_outer_pt': [float(cap_s_out[0]), float(cap_s_out[1])] if cap_s_out is not None else None,
+                'cap_end_inner_pt': [float(cap_e_in[0]), float(cap_e_in[1])] if cap_e_in is not None else None,
+                'cap_end_outer_pt': [float(cap_e_out[0]), float(cap_e_out[1])] if cap_e_out is not None else None,
+                'cap_start_width_m': float(lb.get('cap_start_width_m', 0.0)),
+                'cap_end_width_m': float(lb.get('cap_end_width_m', 0.0)),
                 'side_sign': 1.0,
                 'bay_start_pt': [float(sx0), float(sy0)],
                 'bay_end_pt': [float(sx1), float(sy1)],
@@ -3373,8 +4239,21 @@ class TerraMeshLaybyTool(QgsMapTool):
             's_taper_end': lb['s_taper_end'],
             'taper_start_m': lb['taper_start_m'],
             'taper_end_m': lb['taper_end_m'],
+            'extra_width_m': float(lb['extra_width_m']),
+            'width_start_m': float(lb['width_start_m']),
+            'width_end_m': float(lb['width_end_m']),
             'square_start': bool(lb.get('square_start', False)),
             'square_end': bool(lb.get('square_end', False)),
+            'cap_start_mid_pt': [float(cap_s_mid[0]), float(cap_s_mid[1])] if cap_s_mid is not None else None,
+            'cap_end_mid_pt': [float(cap_e_mid[0]), float(cap_e_mid[1])] if cap_e_mid is not None else None,
+            'cap_start_out_dir': [float(cap_s_dir[0]), float(cap_s_dir[1])] if cap_s_dir is not None else None,
+            'cap_end_out_dir': [float(cap_e_dir[0]), float(cap_e_dir[1])] if cap_e_dir is not None else None,
+            'cap_start_inner_pt': [float(cap_s_in[0]), float(cap_s_in[1])] if cap_s_in is not None else None,
+            'cap_start_outer_pt': [float(cap_s_out[0]), float(cap_s_out[1])] if cap_s_out is not None else None,
+            'cap_end_inner_pt': [float(cap_e_in[0]), float(cap_e_in[1])] if cap_e_in is not None else None,
+            'cap_end_outer_pt': [float(cap_e_out[0]), float(cap_e_out[1])] if cap_e_out is not None else None,
+            'cap_start_width_m': float(lb.get('cap_start_width_m', 0.0)),
+            'cap_end_width_m': float(lb.get('cap_end_width_m', 0.0)),
             'side_sign': lb['side_sign'],
             'bay_start_pt': [float(sx0), float(sy0)],
             'bay_end_pt': [float(sx1), float(sy1)],
@@ -3412,6 +4291,8 @@ class TerraMeshLaybyTool(QgsMapTool):
             self._handle_end_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(QgsPointXY(*hp['bay_end']))), None)
             self._handle_ts_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(QgsPointXY(*hp['taper_start']))), None)
             self._handle_te_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(QgsPointXY(*hp['taper_end']))), None)
+            self._handle_ws_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(QgsPointXY(*hp['width_start']))), None)
+            self._handle_we_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(QgsPointXY(*hp['width_end']))), None)
             self._handle_w_rb.setToGeometry(self._geom_to_canvas(QgsGeometry.fromPointXY(QgsPointXY(*hp['width']))), None)
 
             if math.hypot(hp['taper_start'][0] - hp['in_sa'][0], hp['taper_start'][1] - hp['in_sa'][1]) > 1e-3:
@@ -3424,6 +4305,14 @@ class TerraMeshLaybyTool(QgsMapTool):
                     self._geom_to_canvas(QgsGeometry.fromPolylineXY([QgsPointXY(*hp['in_sb']), QgsPointXY(*hp['taper_end'])])),
                     None,
                 )
+            self._guide_ws_rb.setToGeometry(
+                self._geom_to_canvas(QgsGeometry.fromPolylineXY([QgsPointXY(*hp['in_sa']), QgsPointXY(*hp['width_start'])])),
+                None,
+            )
+            self._guide_we_rb.setToGeometry(
+                self._geom_to_canvas(QgsGeometry.fromPolylineXY([QgsPointXY(*hp['in_sb']), QgsPointXY(*hp['width_end'])])),
+                None,
+            )
             self._guide_w_rb.setToGeometry(
                 self._geom_to_canvas(QgsGeometry.fromPolylineXY([QgsPointXY(*hp['in_mid']), QgsPointXY(*hp['width'])])),
                 None,
@@ -3437,6 +4326,7 @@ class TerraMeshLaybyTool(QgsMapTool):
         was = self._is_active
         self._is_active = False
         self._dragging_handle = None
+        self._drag_center_width_start = None
         self._clear_rubberbands()
         super().deactivate()
         if was:
@@ -3492,6 +4382,8 @@ class TerraMeshLaybyTool(QgsMapTool):
             sb = float(proj['station'])
             if sa > sb:
                 sa, sb = sb, sa
+                self._taper_start_m, self._taper_end_m = self._taper_end_m, self._taper_start_m
+                self._width_start_m, self._width_end_m = self._width_end_m, self._width_start_m
             if sb - sa < 2.0:
                 mid = 0.5 * (sa + sb)
                 sa = max(0.0, mid - 2.0)
@@ -3500,14 +4392,30 @@ class TerraMeshLaybyTool(QgsMapTool):
             self._s_end = sb
             self._phase = 'sculpting'
             self._dragging_handle = None
+            self._drag_center_width_start = None
             self._refresh_rubberbands()
-            self.paramsDragged.emit(self._extra_width_m, self._taper_start_m, self._taper_end_m, self.current_main_length())
+            self.paramsDragged.emit(
+                self._extra_width_m,
+                self._width_start_m,
+                self._width_end_m,
+                self._taper_start_m,
+                self._taper_end_m,
+                self.current_main_length(),
+            )
             self.stateChanged.emit()
             return
         if self._phase == 'sculpting':
             hit = self._hit_test_handle(event)
             if hit is not None:
                 self._dragging_handle = hit
+                if hit == 'width':
+                    self._drag_center_width_start = (
+                        float(self._width_start_m),
+                        float(self._width_end_m),
+                        0.5 * (float(self._width_start_m) + float(self._width_end_m)),
+                    )
+                else:
+                    self._drag_center_width_start = None
                 self.setCursor(_CLOSED_HAND_CURSOR)
 
     def canvasMoveEvent(self, event):
@@ -3550,21 +4458,54 @@ class TerraMeshLaybyTool(QgsMapTool):
                 elif h == 'taper_end':
                     raw_t = max(0.0, ps - float(self._s_end))
                     self._taper_end_m = 0.0 if raw_t < 0.25 else round(min(150.0, raw_t), 1)
+            elif h == 'width_start':
+                hp = self._handle_positions()
+                if hp:
+                    in_sa = hp['in_sa']
+                    nx, ny = hp['n_sa']
+                    lat = (pt.x() - in_sa[0]) * nx + (pt.y() - in_sa[1]) * ny
+                    self._width_start_m = round(max(0.5, min(40.0, lat)), 1)
+                    self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
+            elif h == 'width_end':
+                hp = self._handle_positions()
+                if hp:
+                    in_sb = hp['in_sb']
+                    nx, ny = hp['n_sb']
+                    lat = (pt.x() - in_sb[0]) * nx + (pt.y() - in_sb[1]) * ny
+                    self._width_end_m = round(max(0.5, min(40.0, lat)), 1)
+                    self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
             elif h == 'width':
                 hp = self._handle_positions()
                 if hp:
                     in_mid = hp['in_mid']
                     nx, ny = hp['n_mid']
                     lat = (pt.x() - in_mid[0]) * nx + (pt.y() - in_mid[1]) * ny
-                    self._extra_width_m = round(max(0.5, min(40.0, lat)), 1)
+                    if self._drag_center_width_start is not None:
+                        ws0, we0, mid0 = self._drag_center_width_start
+                        delta = lat - mid0
+                        self._width_start_m = round(max(0.5, min(40.0, ws0 + delta)), 1)
+                        self._width_end_m = round(max(0.5, min(40.0, we0 + delta)), 1)
+                    else:
+                        w_new = round(max(0.5, min(40.0, lat)), 1)
+                        self._width_start_m = w_new
+                        self._width_end_m = w_new
+                    self._extra_width_m = round(0.5 * (self._width_start_m + self._width_end_m), 1)
 
             self._refresh_rubberbands()
-            self.paramsDragged.emit(self._extra_width_m, self._taper_start_m, self._taper_end_m, self.current_main_length())
+            self.paramsDragged.emit(
+                self._extra_width_m,
+                self._width_start_m,
+                self._width_end_m,
+                self._taper_start_m,
+                self._taper_end_m,
+                self.current_main_length(),
+            )
 
     def canvasReleaseEvent(self, event):
         if event.button() == _LEFT_BTN:
             if self._dragging_handle is not None:
                 self._dragging_handle = None
+                self._drag_center_width_start = None
                 self.setCursor(_CROSS_CURSOR)
                 self._refresh_rubberbands()
                 self.stateChanged.emit()
@@ -3848,6 +4789,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             self._host_chain = None
             self._host_kerb_chain = None
             return
+        host_ctype = str(self._host.get('corridor_type', self._corridor_type)).strip().lower()
         excl_c = (
             {self._branch['id']}
             if self._branch is not None and self._branch.get('kind') == 'corridor'
@@ -3859,7 +4801,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             self._net_links if self._net_links else self._links,
             self._pair_junctions,
             self._laybys,
-            corridor_type=self._corridor_type,
+            corridor_type=host_ctype,
             include_laybys=True,
             exclude_corridor_ids=excl_c,
             exclude_junction_fids=excl_j,
@@ -3949,7 +4891,7 @@ class TerraMeshJunctionTool(QgsMapTool):
                     'kind': 'roundabout',
                     'id': f"rb_{meta.get('rb_fid', 0)}",
                     'fid': meta.get('rb_fid', -1),
-                    'corridor_type': meta.get('corridor_type', 'road'),
+                    'corridor_type': meta.get('host_corridor_type', meta.get('corridor_type', 'road')),
                     'cx': float(meta['rb_cx']),
                     'cy': float(meta['rb_cy']),
                     'outer_radius_m': r_o,
@@ -4037,7 +4979,7 @@ class TerraMeshJunctionTool(QgsMapTool):
                     'kind': h_kind,
                     'id': meta.get('host_id', 'host_0'),
                     'fid': meta.get('host_fid', -1),
-                    'corridor_type': meta.get('corridor_type', 'road'),
+                    'corridor_type': meta.get('host_corridor_type', meta.get('corridor_type', 'road')),
                     'width_m': float(meta.get('host_width_m', 12.0)),
                     'sample_gap_m': float(meta.get('host_sample_gap_m', 12.0)),
                     'pts': fb_pts,
@@ -4166,13 +5108,14 @@ class TerraMeshJunctionTool(QgsMapTool):
         self.stateChanged.emit()
 
     def swap_host_and_branch(self) -> bool:
-        """Swap Host and Joining Branch when two corridors are selected."""
+        """Swap Host and Joining Branch when two same-type corridors are selected."""
         if (
             self._phase != 'sculpting'
             or self._pair_type != 'corridor_pair'
             or self._host is None
             or self._branch is None
             or self._host.get('kind') in ('bend', 'taper', 'layby', 'junction')
+            or str(self._host.get('corridor_type', '')).lower() != str(self._branch.get('corridor_type', '')).lower()
         ):
             return False
         new_host = self._branch
@@ -4287,7 +5230,9 @@ class TerraMeshJunctionTool(QgsMapTool):
             and self._pair_type == 'corridor_pair'
             and self._junction_kind not in ('taper_connector', 'corridor_bend')
             and self._host is not None
+            and self._branch is not None
             and self._host.get('kind') == 'corridor'
+            and str(self._host.get('corridor_type', '')).lower() == str(self._branch.get('corridor_type', '')).lower()
         )
 
     def phase(self) -> str:
@@ -4575,6 +5520,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             'solver_version': '4.0',
             'auto_generated': False,
             'corridor_type': self._corridor_type,
+            'host_corridor_type': str(self._host.get('corridor_type', self._corridor_type)).strip().lower() if self._host is not None else self._corridor_type,
             'pair_mode': sol['mode'],
             'branch_id': self._branch['id'],
             'branch_fid': self._branch['fid'],
@@ -4853,11 +5799,23 @@ class TerraMeshJunctionTool(QgsMapTool):
         pt: QgsPointXY,
         exclude_id: str = None,
         required_type: str = None,
+        allowed_types=None,
+        corridor_only_types=None,
         allow_roundabout: bool = True,
         allow_links: bool = False,
     ):
         px, py = pt.x(), pt.y()
         tol_m = max(6.0, self.canvas.mapUnitsPerPixel() * 14.0)
+        allowed_set = set(allowed_types) if allowed_types is not None else ({required_type} if required_type else None)
+        corr_only_set = set(corridor_only_types) if corridor_only_types is not None else set()
+
+        def _type_ok(ct_val: str, is_corridor: bool) -> bool:
+            ct_n = str(ct_val or 'road').strip().lower()
+            if allowed_set is not None and ct_n not in allowed_set:
+                return False
+            if not is_corridor and ct_n in corr_only_set:
+                return False
+            return True
 
         best_elem = None
         best_score = float('inf')
@@ -4865,7 +5823,7 @@ class TerraMeshJunctionTool(QgsMapTool):
         for c in self._corridors:
             if exclude_id and c['id'] == exclude_id:
                 continue
-            if required_type and c['corridor_type'] != required_type:
+            if not _type_ok(c['corridor_type'], is_corridor=True):
                 continue
             proj = project_point_onto_polyline(c['pts'], px, py)
             hit_tol = max(tol_m, c['width_m'] * 0.65)
@@ -4877,7 +5835,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             for lk in self._links:
                 if exclude_id and lk['id'] == exclude_id:
                     continue
-                if required_type and lk['corridor_type'] != required_type:
+                if not _type_ok(lk['corridor_type'], is_corridor=False):
                     continue
                 c_pts = lk.get('center_pts') or lk.get('pts') or []
                 if len(c_pts) < 2:
@@ -4893,7 +5851,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             for lb in self._laybys:
                 if exclude_id and lb['id'] == exclude_id:
                     continue
-                if required_type and lb['corridor_type'] != required_type:
+                if not _type_ok(lb['corridor_type'], is_corridor=False):
                     continue
                 o_pts = lb.get('outer_boundary_pts') or lb.get('outer_edge') or []
                 if len(o_pts) < 2:
@@ -4908,7 +5866,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             for pj in self._pair_junctions:
                 if exclude_id and pj['id'] == exclude_id:
                     continue
-                if required_type and pj['corridor_type'] != required_type:
+                if not _type_ok(pj['corridor_type'], is_corridor=False):
                     continue
                 d_min = float('inf')
                 for k_side in ('lhs_pts', 'rhs_pts', 'center_pts'):
@@ -4925,7 +5883,7 @@ class TerraMeshJunctionTool(QgsMapTool):
             for rb in self._roundabouts:
                 if exclude_id and rb['id'] == exclude_id:
                     continue
-                if required_type and rb['corridor_type'] != required_type:
+                if not _type_ok(rb['corridor_type'], is_corridor=False):
                     continue
                 d_center = math.hypot(px - rb['cx'], py - rb['cy'])
                 d_ring = abs(d_center - rb['outer_radius_m'])
@@ -5061,22 +6019,42 @@ class TerraMeshJunctionTool(QgsMapTool):
             return
 
         if self._phase == 'awaiting_second':
+            first_type = str(self._first_elem.get('corridor_type', 'road')).strip().lower()
+            first_kind = self._first_elem.get('kind', 'corridor')
+            is_connector_mode = self._junction_kind in ('taper_connector', 'corridor_bend')
             allow_rb = (
-                self._first_elem['kind'] == 'corridor'
-                and self._junction_kind not in ('taper_connector', 'corridor_bend')
+                first_kind == 'corridor'
+                and not is_connector_mode
             )
             allow_links_second = (
-                self._first_elem['kind'] == 'corridor'
+                first_kind == 'corridor'
                 and self._junction_kind not in ('taper_connector', 'corridor_bend', 'roundabout_slip', 'dual_roundabout_slip')
             )
+            allowed_second = {first_type}
+            corr_only_second = set()
+            if not is_connector_mode:
+                if first_type == 'road':
+                    allowed_second.add('footpath')
+                    corr_only_second.add('footpath')
+                elif first_type == 'footpath' and first_kind == 'corridor':
+                    allowed_second.add('road')
             elem2 = self._pick_element_at(
                 pt,
                 exclude_id=self._first_elem['id'],
-                required_type=self._first_elem['corridor_type'],
+                allowed_types=allowed_second,
+                corridor_only_types=corr_only_second,
                 allow_roundabout=allow_rb,
                 allow_links=allow_links_second,
             )
             if elem2 is None:
+                return
+            if not _pair_types_compatible(
+                first_type,
+                elem2.get('corridor_type', 'road'),
+                kind_a=first_kind,
+                kind_b=elem2.get('kind', 'corridor'),
+                junction_kind=self._junction_kind,
+            ):
                 return
             roles = detect_pair_roles(self._first_elem, elem2)
             if not roles:

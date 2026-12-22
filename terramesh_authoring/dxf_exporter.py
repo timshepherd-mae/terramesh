@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Pure-Python 3D Breakline DXF Exporter (AutoCAD 2000 / AC1015 3D POLYLINE) for TerraMesh Corridor Authoring v4.6.0.
+Pure-Python 3D Breakline DXF Exporter (AutoCAD 2000 / AC1015 3D POLYLINE) for TerraMesh Corridor Authoring v4.6.2.
 
 Exports exact 3D (X, Y, Z) continuous tramline breaklines in the user-confirmed GeoTIFF CRS
 with ZERO origin shifting:

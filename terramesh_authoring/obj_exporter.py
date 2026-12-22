@@ -88,7 +88,7 @@ def write_adaptive_crs_obj_bundle(
         )
 
     with open(output_obj_path, 'w', encoding='utf-8') as of:
-        of.write(f'# TerraMesh Corridor Authoring v4.6.0 — Curvature-Filtered Constrained Delaunay TIN\n')
+        of.write(f'# TerraMesh Corridor Authoring v4.6.2 — Curvature-Filtered Constrained Delaunay TIN\n')
         of.write(f'# CRS: {target_crs.authid()} ({target_crs.description()})\n')
         of.write('# Origin Shift: NONE (Exact User-Confirmed GeoTIFF CRS Coordinates)\n')
         of.write(f'# Axis Convention: {axis_desc}\n')
@@ -115,7 +115,7 @@ def write_adaptive_crs_obj_bundle(
             json.dump(
                 {
                     'plugin': 'TerraMesh Corridor Authoring',
-                    'version': '4.6.0',
+                    'version': '4.6.2',
                     'mesh_kernel': 'curvature_filtered_constrained_delaunay_tin',
                     'crs_authid': target_crs.authid(),
                     'crs_description': target_crs.description(),
